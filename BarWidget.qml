@@ -31,6 +31,8 @@ BarWidget {
   readonly property real rainVolume: ready ? beats.rainVolume : 1
   readonly property real carrierHz: ready ? beats.carrierHz : Beats.DEFAULT_CARRIER
   readonly property real carrierLevel: Beats.levelFromCarrier(carrierHz)
+  readonly property string noiseColor: ready ? beats.noiseColor : Beats.DEFAULT_NOISE_COLOR
+  readonly property real maskFreq: ready ? beats.maskFreq : Beats.DEFAULT_MASK_FREQ
   readonly property real beatHz: ready ? beats.beatHz : 10
   readonly property string presetName: ready ? beats.presetName : "Brainwaves"
   readonly property string effect: ready ? beats.effect : ""
@@ -67,6 +69,19 @@ BarWidget {
   property bool keyboardNavActive: false
   // True briefly while Shift-nudging so icons match drag scrub visuals.
   property bool nudgeFlash: false
+  // True briefly while Shift-wheel adjusts the mask/notch frequency, so the
+  // noise caption can show the frequency instead of the color name.
+  property bool maskAdjustFlash: false
+
+  // Noise caption: the active color name; while Shift-adjusting a
+  // mask/notch bed it shows the frequency instead (e.g. "6k").
+  readonly property string noiseCaption: {
+    if (root.maskAdjustFlash && (root.noiseColor === "mask" || root.noiseColor === "notch")) {
+      var k = Math.round(root.maskFreq / 100) / 10
+      return (k === Math.round(k) ? String(Math.round(k)) : String(k)) + "k"
+    }
+    return root.noiseColor
+  }
 
   readonly property int headerCols: 4
   readonly property int presetCols: 2
@@ -246,6 +261,12 @@ BarWidget {
     id: nudgeFlashTimer
     interval: 120
     onTriggered: root.nudgeFlash = false
+  }
+
+  Timer {
+    id: maskFlashTimer
+    interval: 1200
+    onTriggered: root.maskAdjustFlash = false
   }
 
   IpcHandler {
@@ -692,6 +713,10 @@ BarWidget {
             tip: "Noise"
             volume: root.noiseVolume
             glyph: noiseGlyph
+            caption: root.noiseCaption
+            captionVisible: true
+            wheelCycles: true
+            rightCycles: true
             onActivated: {
               root.focusBed("noise")
               if (root.ready) root.beats.toggleNoise()
@@ -700,6 +725,20 @@ BarWidget {
               root.focusBed("noise")
               if (root.ready) root.beats.setNoiseVolume(v)
             }
+            // Wheel cycles colors (up = next, down = prev) instead of
+            // changing volume; Shift+wheel nudges the mask frequency when
+            // the color is mask or notch. Right-click cycles to next and
+            // never triggers the tap toggle.
+            onWheeled: function(dir, shift) {
+              if (shift && (root.noiseColor === "mask" || root.noiseColor === "notch")) {
+                if (root.ready) root.beats.nudgeMaskFreq(dir)
+                root.maskAdjustFlash = true
+                maskFlashTimer.restart()
+              } else {
+                if (root.ready) root.beats.cycleNoiseColor(dir)
+              }
+            }
+            onRightTapped: if (root.ready) root.beats.cycleNoiseColor(1)
           }
           FloorButton {
             on: root.rainLive
@@ -769,12 +808,21 @@ BarWidget {
     property string bed: ""
     property real volume: 1
     property Component glyph: null
+    // Caption slot: empty = percent on hover (rain). Set + captionVisible
+    // = always-visible text (noise color); hover appends the percent.
+    property string caption: ""
+    property bool captionVisible: false
+    // Opt-in gesture relays passed through to the inner scrub.
+    property bool wheelCycles: false
+    property bool rightCycles: false
     signal activated()
     signal volumeMoved(real volume)
+    signal wheeled(int dir, bool shift)
+    signal rightTapped()
 
     implicitWidth: Math.max(
       glyphLoader.item ? Math.ceil(glyphLoader.item.width) : Style.font.display,
-      valueLabel.implicitWidth
+      captionMetrics.implicitWidth
     )
     implicitHeight: root.headerIconH + root.headerValueH
 
@@ -826,17 +874,34 @@ BarWidget {
     }
 
     Text {
+      id: captionMetrics
+      visible: false
+      textFormat: Text.PlainText
+      // Widest caption the slot can ever show, so hover text cannot shift
+      // the button (or its neighbor) sideways.
+      text: floor.caption !== "" ? floor.caption + " 100%" : "100%"
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      font.bold: true
+    }
+
+    Text {
       id: valueLabel
       anchors.horizontalCenter: parent.horizontalCenter
       anchors.top: parent.top
       anchors.topMargin: root.headerIconH
       textFormat: Text.PlainText
-      text: Math.round(floor.volume * 100) + "%"
+      text: {
+        var pct = Math.round(floor.volume * 100) + "%"
+        if (floor.caption !== "")
+          return floor.showValue ? floor.caption + " " + pct : floor.caption
+        return pct
+      }
       color: floor.glyphColor
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: true
-      opacity: floor.showValue ? 1 : 0
+      opacity: floor.captionVisible || floor.showValue ? 1 : 0
       z: 2
 
       Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
@@ -849,7 +914,11 @@ BarWidget {
       width: parent.width
       height: root.headerIconH
       value: floor.volume
+      wheelCycles: floor.wheelCycles
+      rightCycles: floor.rightCycles
       onScrubbed: function(v) { floor.volumeMoved(v) }
+      onWheeled: function(dir, shift) { floor.wheeled(dir, shift) }
+      onRightTapped: floor.rightTapped()
       onDraggingChanged: {
         if (scrub.dragging && floor.bed)
           root.focusBed(floor.bed)

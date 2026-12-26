@@ -15,6 +15,16 @@ var DEFAULT_NOISE = true
 var DEFAULT_VOLUME = 1
 var DEFAULT_MODE = "binaural"
 
+// Noise bed colors — every color is loudness-matched to brown in the
+// generator; the UI only ever sends the name.
+var NOISE_COLORS = ["brown", "pink", "white", "gray", "mask", "notch"]
+var DEFAULT_NOISE_COLOR = "brown"
+// Mask/notch center frequency band and nudge step (Hz).
+var DEFAULT_MASK_FREQ = 6000
+var MIN_MASK_FREQ = 2000
+var MAX_MASK_FREQ = 12000
+var MASK_FREQ_STEP = 500
+
 // Row-major for a 2-column x 4-row grid. kind: "tones" (binaural /
 // isochronic beats), "focus" (16 Hz AM pink noise) or "breathe"
 // (0.1 Hz ocean swell); the voices replace the tones.
@@ -111,6 +121,40 @@ function toneMode(value) {
   return DEFAULT_MODE
 }
 
+// Noise bed color: only the six known names are accepted; anything else
+// falls back to the default.
+function noiseColor(value) {
+  var v = String(value === undefined || value === null ? "" : value).toLowerCase()
+  for (var i = 0; i < NOISE_COLORS.length; i++) {
+    if (NOISE_COLORS[i] === v) return v
+  }
+  return DEFAULT_NOISE_COLOR
+}
+
+function clampMaskFreq(value, fallback) {
+  if (fallback === undefined) fallback = DEFAULT_MASK_FREQ
+  if (value === undefined || value === null || value === "") return fallback
+  var n = Number(value)
+  if (!isFinite(n)) return fallback
+  if (n < MIN_MASK_FREQ) n = MIN_MASK_FREQ
+  if (n > MAX_MASK_FREQ) n = MAX_MASK_FREQ
+  return n
+}
+
+// Cycle position in NOISE_COLORS; wraps in both directions.
+function nextNoiseColor(current, step) {
+  var n = NOISE_COLORS.length
+  var idx = -1
+  for (var i = 0; i < n; i++) {
+    if (NOISE_COLORS[i] === current) { idx = i; break }
+  }
+  if (idx < 0) idx = 0
+  var s = Number(step)
+  if (!isFinite(s)) s = 1
+  var next = (((idx + Math.round(s)) % n) + n) % n
+  return NOISE_COLORS[next]
+}
+
 // The generator voice a preset maps to ("tones", "focus", "breathe").
 function presetKind(preset) {
   var kind = preset && preset.kind ? String(preset.kind) : "tones"
@@ -155,6 +199,8 @@ function config(entry) {
     rainVolume: clampVolume(e.rainVolume, DEFAULT_VOLUME),
     masterVolume: clampVolume(e.masterVolume, DEFAULT_VOLUME),
     carrier: clampCarrier(e.carrier, DEFAULT_CARRIER),
-    mode: toneMode(e.mode)
+    mode: toneMode(e.mode),
+    noiseColor: noiseColor(e.noiseColor),
+    maskFreq: clampMaskFreq(e.maskFreq, DEFAULT_MASK_FREQ)
   }
 }

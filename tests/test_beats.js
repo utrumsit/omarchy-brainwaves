@@ -67,6 +67,26 @@ ok("mode parses isochronic", B.config({ mode: "isochronic" }).mode === "isochron
 ok("mode case-insensitive", B.config({ mode: "ISOCHRONIC" }).mode === "isochronic");
 ok("mode unknown falls back", B.config({ mode: "bogus" }).mode === "binaural");
 ok("mode missing falls back", B.config({}).mode === "binaural");
+ok("noise color defaults brown", B.config(null).noiseColor === "brown");
+ok("noise color from entry", B.config({ noiseColor: "gray" }).noiseColor === "gray");
+ok("noise color case-insensitive", B.config({ noiseColor: "MASK" }).noiseColor === "mask");
+ok("noise color unknown falls back", B.config({ noiseColor: "bogus" }).noiseColor === "brown");
+ok("noise color missing falls back", B.config({}).noiseColor === "brown");
+ok("six noise colors ordered", B.NOISE_COLORS.join(",") === "brown,pink,white,gray,mask,notch");
+ok("mask freq defaults 6000", B.config(null).maskFreq === 6000);
+ok("mask freq from entry", B.config({ maskFreq: 3000 }).maskFreq === 3000);
+ok("mask freq clamped both ways", B.config({ maskFreq: 99999 }).maskFreq === 12000
+  && B.config({ maskFreq: 10 }).maskFreq === 2000);
+ok("mask freq non-numeric falls back", B.config({ maskFreq: "abc" }).maskFreq === 6000);
+ok("mask freq band", B.MIN_MASK_FREQ === 2000 && B.MAX_MASK_FREQ === 12000
+  && B.MASK_FREQ_STEP === 500);
+ok("nextNoiseColor wraps forward", B.nextNoiseColor("brown", 1) === "pink"
+  && B.nextNoiseColor("notch", 1) === "brown");
+ok("nextNoiseColor wraps backward", B.nextNoiseColor("brown", -1) === "notch"
+  && B.nextNoiseColor("pink", -1) === "brown");
+ok("nextNoiseColor multi-step", B.nextNoiseColor("brown", 3) === "gray"
+  && B.nextNoiseColor("gray", -3) === "brown");
+ok("nextNoiseColor unknown current starts at brown", B.nextNoiseColor("nope", 1) === "pink");
 ok("noise defaults on", B.config(null).noise === true);
 ok("rain defaults off", B.config(null).rain === false);
 ok("volume defaults full", B.config(null).volume === 1);

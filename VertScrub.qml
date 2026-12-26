@@ -25,11 +25,22 @@ MouseArea {
 
   hoverEnabled: true
   preventStealing: true
-  acceptedButtons: root.resetGestures ? (Qt.LeftButton | Qt.RightButton) : Qt.LeftButton
+  acceptedButtons: (root.resetGestures || root.rightCycles)
+    ? (Qt.LeftButton | Qt.RightButton) : Qt.LeftButton
   cursorShape: dragging || didMove ? Qt.SizeVerCursor : idleCursor
 
   signal scrubbed(real value)
   signal tapped()
+
+  // Opt-in gesture relays (noise bed). Off by default, so rain and the
+  // other scrubs keep their current behavior. With wheelCycles the wheel
+  // reports wheeled(dir, shift) instead of scrubbing volume; with
+  // rightCycles the right button is accepted and reports rightTapped
+  // instead of tapped/resetRequested.
+  property bool wheelCycles: false
+  property bool rightCycles: false
+  signal wheeled(int dir, bool shift)
+  signal rightTapped()
 
   Timer {
     id: wheelLiveTimer
@@ -69,9 +80,9 @@ MouseArea {
   }
 
   onPressed: {
-    // Right button is reset-only when enabled; never scrub with it.
+    // Right button is reset/cycle-only when enabled; never scrub with it.
     if (mouse.button === Qt.RightButton) {
-      if (!root.resetGestures) return
+      if (!root.resetGestures && !root.rightCycles) return
       root.dragging = false
       root.didMove = false
       return
@@ -126,6 +137,10 @@ MouseArea {
     if (!wasDrag) root.wheelLive = false
     if (wasDrag) return
     if (btn === Qt.RightButton) {
+      if (root.rightCycles) {
+        root.rightTapped()
+        return
+      }
       if (root.resetGestures) root.resetRequested()
       return
     }
@@ -145,6 +160,10 @@ MouseArea {
   }
 
   onWheel: function(w) {
+    if (root.wheelCycles) {
+      root.wheeled(w.angleDelta.y > 0 ? 1 : -1, !!(w.modifiers & Qt.ShiftModifier))
+      return
+    }
     var step = w.angleDelta.y > 0 ? 0.05 : -0.05
     root.wheelLive = true
     wheelLiveTimer.restart()

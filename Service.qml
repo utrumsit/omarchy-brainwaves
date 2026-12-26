@@ -42,6 +42,15 @@ Item {
   property real rainVolumeSnap: 1
   property real masterVolume: 1
   property bool hydrated: false
+  // Noise bed color + mask/notch center (persisted, validated by config).
+  property string noiseColor: Beats.DEFAULT_NOISE_COLOR
+  property real maskFreq: Beats.DEFAULT_MASK_FREQ
+  // Fade-out timer in minutes (0 = off). Session-only: never persisted, so
+  // a stale timer cannot fire after a restart.
+  property real timerMinutes: 0
+  // True while a TIMER is armed and the UI has not STOPped since; the
+  // generator exits with code 3 when the timer expires (see onExited).
+  property bool timerArmed: false
   // Moodist light-rain.mp3 — decoded once by the generator to PCM cache.
   readonly property string rainFile: sourceDir + "/assets/light-rain.mp3"
 
@@ -80,6 +89,8 @@ Item {
     current.masterVolume = masterVolume
     current.carrier = carrierHz
     current.mode = toneMode
+    current.noiseColor = noiseColor
+    current.maskFreq = maskFreq
     if (shell && typeof shell.updateEntryInline === "function")
       shell.updateEntryInline(pluginId, current)
   }
@@ -103,6 +114,8 @@ Item {
     masterVolume = config.masterVolume
     carrierHz = config.carrier
     toneMode = config.mode
+    noiseColor = config.noiseColor
+    maskFreq = config.maskFreq
     // Do not warm-start the generator — no stream until something sounds.
   }
 
@@ -140,6 +153,8 @@ Item {
   function shutdownIfIdle() {
     if (playing || noiseLive || rainLive) return
     if (!player.running) return
+    // A user-initiated stop cancels any armed fade-out timer.
+    timerArmed = false
     // Fade beds/tones then STOP so the PipeWire stream disappears.
     player.write("TONES off\nNOISE off\nRAIN off\nSTOP\n")
   }
@@ -210,6 +225,7 @@ Item {
     playing = false
     noiseLive = false
     rainLive = false
+    timerArmed = false
     if (player.running)
       player.write("TONES off\nNOISE off\nRAIN off\nSTOP\n")
   }
@@ -223,6 +239,7 @@ Item {
     playing = false
     noiseLive = false
     rainLive = false
+    timerArmed = false
     if (player.running)
       player.write("TONES off\nNOISE off\nRAIN off\nSTOP\n")
   }
@@ -386,6 +403,54 @@ Item {
     setMode(toneMode === "binaural" ? "isochronic" : "binaural")
   }
 
+  // Noise bed color: cycle through the six loudness-matched colors, or set
+  // one directly. Unknown names are ignored (Beats.noiseColor validates).
+  function cycleNoiseColor(step) {
+    setNoiseColor(Beats.nextNoiseColor(noiseColor, step))
+  }
+
+  function setNoiseColor(name) {
+    var v = Beats.noiseColor(name)
+    if (v === noiseColor) return
+    noiseColor = v
+    schedulePersist()
+    tell("NOISECOLOR " + noiseColor + "\n")
+  }
+
+  // Mask/notch center frequency: 500 Hz steps, clamped to 2000–12000.
+  function nudgeMaskFreq(steps) {
+    var n = Number(steps)
+    if (!isFinite(n) || n === 0) return
+    setMaskFreq(maskFreq + n * Beats.MASK_FREQ_STEP)
+  }
+
+  function setMaskFreq(value) {
+    var next = Beats.clampMaskFreq(value, maskFreq)
+    if (Math.abs(next - maskFreq) < 0.01) return
+    maskFreq = next
+    schedulePersist()
+    tell("MASKFREQ " + maskFreq + "\n")
+  }
+
+  // Fade-out timer: minutes (fractional ok) or "off"/0 to cancel. The
+  // generator fades the whole mix over the final 30 s and exits with code
+  // 3 when it completes; onExited treats that as a normal stop. A new
+  // timer replaces the old one; cancelling mid-fade restores the level.
+  function setTimer(value) {
+    var s = String(value === undefined || value === null ? "" : value).trim().toLowerCase()
+    if (s === "off" || s === "none" || s === "0" || s === "0.0") {
+      timerMinutes = 0
+      timerArmed = false
+      if (player.running) tell("TIMER off\n")
+      return
+    }
+    var m = Number(s)
+    if (!isFinite(m) || m <= 0) return
+    timerMinutes = m
+    timerArmed = true
+    if (player.running) tell("TIMER " + m + "\n")
+  }
+
   function toggleRain() {
     if (rainLive) {
       setRain(false)
@@ -408,6 +473,9 @@ Item {
       voice: presetVoice,
       noise: noiseLive,
       rain: rainLive,
+      noiseColor: noiseColor,
+      maskFreq: maskFreq,
+      timer: timerMinutes,
       muted: muted,
       noisePref: noise,
       rainPref: rain,
@@ -437,6 +505,10 @@ Item {
       player.write("RAINVOL " + root.rainGain() + "\n")
       player.write("CARRIER " + root.carrierHz + "\n")
       player.write("MODE " + root.toneMode + "\n")
+      player.write("NOISECOLOR " + root.noiseColor + "\n")
+      player.write("MASKFREQ " + root.maskFreq + "\n")
+      if (root.timerArmed && root.timerMinutes > 0)
+        player.write("TIMER " + root.timerMinutes + "\n")
       player.write("NOISE " + (root.noiseLive ? "on" : "off") + "\n")
       player.write("RAIN " + (root.rainLive ? "on" : "off") + "\n")
       if (root.playing) {
@@ -447,8 +519,22 @@ Item {
         player.write("TONES off\n")
       }
     }
-    onExited: function() {
-      // Only respawn if something still needs audio (crash mid-play).
+    onExited: function(exitCode) {
+      // Exit code 3: the fade-out TIMER expired — a deliberate, clean
+      // stop. Clear the bed state and do NOT respawn.
+      if (exitCode === 3) {
+        root.timerArmed = false
+        root.timerMinutes = 0
+        root.muted = false
+        root.snapPlaying = false
+        root.snapNoise = false
+        root.snapRain = false
+        root.playing = false
+        root.noiseLive = false
+        root.rainLive = false
+        return
+      }
+      // Any other exit: only respawn if something still needs audio (crash).
       if (root.playing || root.noiseLive || root.rainLive)
         Qt.callLater(root.ensureGenerator)
     }
@@ -494,6 +580,24 @@ Item {
       var v = String(value || "").toLowerCase()
       if (v === "binaural" || v === "isochronic") root.setMode(v)
       else root.toggleMode()
+      return root.statusJson()
+    }
+    // Noise bed color: brown|pink|white|gray|mask|notch; empty/next cycles.
+    function noisecolor(value: string): string {
+      var v = String(value || "").toLowerCase()
+      if (v === "" || v === "next" || v === "cycle") root.cycleNoiseColor(1)
+      else if (Beats.NOISE_COLORS.indexOf(v) >= 0) root.setNoiseColor(v)
+      return root.statusJson()
+    }
+    // Mask/notch center frequency in Hz (clamped 2000–12000).
+    function maskfreq(value: string): string {
+      if (value !== undefined && value !== null && String(value).length)
+        root.setMaskFreq(value)
+      return root.statusJson()
+    }
+    // Fade-out timer: minutes (fractional ok) or "off"/0 to cancel.
+    function timer(value: string): string {
+      root.setTimer(value)
       return root.statusJson()
     }
   }

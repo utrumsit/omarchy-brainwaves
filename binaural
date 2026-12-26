@@ -21,6 +21,9 @@ Stdin commands (live mode):
     VOLUME <0-1 or 0-100>   # tones/voices only
     NOISEVOL <0-1 or 0-100>
     RAINVOL <0-1 or 0-100>
+    NOISECOLOR brown|pink|white|gray|mask|notch
+    MASKFREQ <hz>              # mask/notch center, 2000–12000
+    TIMER <minutes|off>        # fade-out timer; exit code 3 when it fires
     STOP
 """
 
@@ -77,6 +80,46 @@ BREATHE_FLOOR = 0.25
 BREATHE_AMP = 0.44
 # Original bed 0.24, then −4 dB, then ×(80/42) to match rainVolumeMax 42→80.
 NOISE_AMP = 0.25 * (10 ** (-4.0 / 20.0)) * (80 / 42)
+
+# Noise bed colors. Every color is loudness-matched to the brown bed: the
+# gain below is brown's raw bed RMS divided by that color's raw bed RMS,
+# measured over ~2 s of the real render path (see measure_noise_gains;
+# re-run with BINAURAL_CALIBRATE=1 after editing any filter). Within ~1 dB.
+NOISE_COLORS = ("brown", "pink", "white", "gray", "mask", "notch")
+NOISE_GAINS = {
+    "brown": 1.0,
+    "pink": 0.130,
+    "white": 0.385,
+    "gray": 0.402,
+    "mask": 2.03,
+    "notch": 0.137,
+}
+DEFAULT_MASK_FREQ = 6000.0
+MIN_MASK_FREQ = 2000.0
+MAX_MASK_FREQ = 12000.0
+# Gray shaping (inverse-ISO-226 style): gentle low cut, a dip where the
+# ear is most sensitive, a lift toward 8–12 kHz, soft top roll-off.
+GRAY_HP_HZ = 90.0
+GRAY_DIP_HZ = 3000.0
+GRAY_DIP_DB = -5.0
+GRAY_LIFT_HZ = 9500.0
+GRAY_LIFT_DB = 5.5
+GRAY_LP_HZ = 15000.0
+# Mask bed: ±3 % center drift at ~0.08 Hz so the narrow band sounds alive.
+MASK_DRIFT_HZ = 0.08
+MASK_DRIFT_DEPTH = 0.03
+MASK_DRIFT_PHASE_R = 2.1  # right-ear drift phase (decorrelates the ears)
+MASK_Q = 5.0
+NOTCH_Q = 1.4
+# Color switches crossfade the old/new bed over ~50 ms — no clicks, no
+# volume jump (both beds are loudness-matched to brown).
+NOISE_XFADE_SEC = 0.05
+# Fade-out timer: the last 30 s of the mix fade to zero (raised cosine).
+TIMER_FADE_SEC = 30.0
+# A cancelled timer restores the level over ~0.3 s instead of snapping.
+TIMER_RESTORE_SEC = 0.3
+# Exit code when the engine stopped because the TIMER expired.
+EXIT_TIMER = 3
 # Prior rain used mpv --volume up to rainVolumeMax=80 with cubic softvol
 # ⇒ linear ≈ 0.8³ = 0.512 of the MP3 on its own stream. Mix into this
 # stream as a bed under tones/noise; 0.50 keeps perceived level in the
@@ -134,6 +177,233 @@ class Pink:
         self.b1 = 0.96300 * self.b1 + white * 0.2965164
         self.b2 = 0.57000 * self.b2 + white * 1.0526913
         return self.b0 + self.b1 + self.b2 + white * 0.1848
+
+
+class Biquad:
+    """RBJ "audio EQ cookbook" biquad, transposed direct-form II.
+
+    Coefficient formulas are the standard cookbook ones, normalized by
+    a0. Used for the gray shaping cascade and the mask/notch beds. The
+    set_* methods re-tune in place while preserving state, so the mask
+    bed can drift its center frequency (or jump to a new MASKFREQ) at a
+    slow boundary without clicks.
+    """
+
+    __slots__ = ("b0", "b1", "b2", "a1", "a2", "s1", "s2")
+
+    def __init__(self, b0: float, b1: float, b2: float,
+                 a1: float, a2: float) -> None:
+        self.b0 = b0
+        self.b1 = b1
+        self.b2 = b2
+        self.a1 = a1
+        self.a2 = a2
+        self.s1 = 0.0
+        self.s2 = 0.0
+
+    def tick(self, x: float) -> float:
+        y = self.b0 * x + self.s1
+        self.s1 = self.b1 * x - self.a1 * y + self.s2
+        self.s2 = self.b2 * x - self.a2 * y
+        return y
+
+    @staticmethod
+    def _coeffs(kind: str, f0: float, q: float, db: float = 0.0):
+        w0 = TWO_PI * f0 / RATE
+        cw = math.cos(w0)
+        alpha = math.sin(w0) / (2.0 * q)
+        if kind == "lp":
+            b0 = b2 = (1.0 - cw) / 2.0
+            b1 = 1.0 - cw
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cw
+            a2 = 1.0 - alpha
+        elif kind == "hp":
+            b0 = b2 = (1.0 + cw) / 2.0
+            b1 = -(1.0 + cw)
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cw
+            a2 = 1.0 - alpha
+        elif kind == "bp":
+            # Constant peak gain (peak = 1 at f0).
+            b0 = alpha
+            b1 = 0.0
+            b2 = -alpha
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cw
+            a2 = 1.0 - alpha
+        elif kind == "notch":
+            b0 = b2 = 1.0
+            b1 = -2.0 * cw
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cw
+            a2 = 1.0 - alpha
+        elif kind == "pk":
+            a = 10.0 ** (db / 40.0)
+            b0 = 1.0 + alpha * a
+            b1 = -2.0 * cw
+            b2 = 1.0 - alpha * a
+            a0 = 1.0 + alpha / a
+            a1 = -2.0 * cw
+            a2 = 1.0 - alpha / a
+        else:
+            raise ValueError(kind)
+        return b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0
+
+    @classmethod
+    def lowpass(cls, f0: float, q: float) -> "Biquad":
+        return cls(*cls._coeffs("lp", f0, q))
+
+    @classmethod
+    def highpass(cls, f0: float, q: float) -> "Biquad":
+        return cls(*cls._coeffs("hp", f0, q))
+
+    @classmethod
+    def bandpass(cls, f0: float, q: float) -> "Biquad":
+        return cls(*cls._coeffs("bp", f0, q))
+
+    @classmethod
+    def notch(cls, f0: float, q: float) -> "Biquad":
+        return cls(*cls._coeffs("notch", f0, q))
+
+    @classmethod
+    def peaking(cls, f0: float, q: float, db: float) -> "Biquad":
+        return cls(*cls._coeffs("pk", f0, q, db))
+
+    def set_bandpass(self, f0: float, q: float) -> None:
+        self.b0, self.b1, self.b2, self.a1, self.a2 = self._coeffs("bp", f0, q)
+
+    def set_notch(self, f0: float, q: float) -> None:
+        self.b0, self.b1, self.b2, self.a1, self.a2 = self._coeffs("notch", f0, q)
+
+
+class White:
+    """Plain PRNG output — the unshaped reference bed."""
+
+    __slots__ = ()
+
+    def tick(self, white: float) -> float:
+        return white
+
+
+class Gray:
+    """White noise shaped toward perceptual flatness: a cascade of RBJ
+    biquads approximating the inverse ISO-226 equal-loudness contour —
+    a gentle low cut below ~100 Hz, a dip around 2–5 kHz where the ear
+    is most sensitive, a lift toward 8–12 kHz, and a soft top roll-off
+    so the lift does not turn harsh. Independent instance per ear."""
+
+    __slots__ = ("stages",)
+
+    def __init__(self) -> None:
+        self.stages = (
+            Biquad.highpass(GRAY_HP_HZ, 0.707),
+            Biquad.peaking(GRAY_DIP_HZ, 1.0, GRAY_DIP_DB),
+            Biquad.peaking(GRAY_LIFT_HZ, 1.2, GRAY_LIFT_DB),
+            Biquad.lowpass(GRAY_LP_HZ, 0.707),
+        )
+
+    def tick(self, white: float) -> float:
+        x = white
+        for s in self.stages:
+            x = s.tick(x)
+        return x
+
+
+class MaskBand:
+    """Narrowband noise centered at `freq`: white through two cascaded
+    bandpass biquads (Q ≈ 5) whose center drifts ±3 % at ~0.08 Hz so it
+    sounds natural instead of robotic. Coefficients are recomputed only
+    every 1024 samples — the drift is slow enough that nothing hears the
+    re-tune, and it saves the per-sample trig. Independent per ear."""
+
+    __slots__ = ("bp1", "bp2", "freq", "q", "phase", "drift_inc", "t", "n")
+
+    def __init__(self, freq: float, phase: float, q: float = MASK_Q) -> None:
+        self.freq = float(freq)
+        self.q = float(q)
+        self.phase = float(phase)
+        self.drift_inc = TWO_PI * MASK_DRIFT_HZ / RATE
+        self.t = float(phase)
+        self.n = 0
+        self.bp1 = Biquad.bandpass(self.freq, self.q)
+        self.bp2 = Biquad.bandpass(self.freq, self.q)
+
+    def _retune(self) -> None:
+        f = self.freq * (1.0 + MASK_DRIFT_DEPTH * math.sin(self.t))
+        self.bp1.set_bandpass(f, self.q)
+        self.bp2.set_bandpass(f, self.q)
+
+    def tick(self, white: float) -> float:
+        self.n += 1
+        if self.n >= 1024:
+            self.n = 0
+            self._retune()
+        self.t += self.drift_inc
+        if self.t >= TWO_PI:
+            self.t -= TWO_PI
+        return self.bp2.tick(self.bp1.tick(white))
+
+
+class NotchBed:
+    """Pink noise through a notch biquad about 1 octave wide (Q ≈ 1.4,
+    i.e. ±0.5 octave) centered at the mask frequency — tinnitus-mask
+    style notch conditioning. Independent instance per ear."""
+
+    __slots__ = ("pink", "eq")
+
+    def __init__(self, freq: float) -> None:
+        self.pink = Pink()
+        self.eq = Biquad.notch(freq, NOTCH_Q)
+
+    def tick(self, white: float) -> float:
+        return self.eq.tick(self.pink.tick(white))
+
+
+def make_noise_pair(color: str, freq: float = DEFAULT_MASK_FREQ):
+    """Fresh, independent per-ear generator pair for one noise color.
+
+    Each ear gets its own instance so the bed stays decorrelated like
+    the existing brown bed; mask/notch ears also get different drift
+    phases. Callers must only use one pair at a time (the engine keeps
+    the outgoing pair alive during a color crossfade).
+    """
+    if color == "brown":
+        return Brown(), Brown()
+    if color == "pink":
+        return Pink(), Pink()
+    if color == "white":
+        return White(), White()
+    if color == "gray":
+        return Gray(), Gray()
+    if color == "mask":
+        return MaskBand(freq, 0.0), MaskBand(freq, MASK_DRIFT_PHASE_R)
+    if color == "notch":
+        return NotchBed(freq), NotchBed(freq)
+    raise ValueError(color)
+
+
+def measure_noise_gains(seconds: float = 2.0, seed: int = 0xC0FFEE) -> dict:
+    """Raw bed RMS of every color over `seconds`, normalized so brown = 1.
+
+    Run with BINAURAL_CALIBRATE=1 (or import and call) to refresh
+    NOISE_GAINS after editing any filter; the result is what keeps every
+    color within ~1 dB of the brown bed at the same volume setting.
+    """
+    n = max(1, int(RATE * seconds))
+    rms: dict[str, float] = {}
+    for color in NOISE_COLORS:
+        rng = LCG(seed)
+        left, right = make_noise_pair(color, DEFAULT_MASK_FREQ)
+        acc = 0.0
+        for _ in range(n):
+            w = rng.uniform()
+            a = left.tick(w)
+            b = right.tick(w)
+            acc += a * a + b * b
+        rms[color] = math.sqrt(acc / (2 * n))
+    base = rms["brown"]
+    return {c: base / r for c, r in rms.items()}
 
 
 class RainLoop:
@@ -447,8 +717,26 @@ class Engine:
         self.phase_breathe = 0.0
         self.mode = "binaural"
         self.voice = "tones"
-        self.brown_l = Brown()
-        self.brown_r = Brown()
+        # Noise bed: one color at a time, independent generator per ear.
+        # brown stays the default; every color is loudness-matched to it.
+        self.noise_color = "brown"
+        self.mask_freq = DEFAULT_MASK_FREQ
+        self.noise_l, self.noise_r = make_noise_pair("brown", self.mask_freq)
+        # Outgoing bed + ramp while a color switch crossfades (~50 ms).
+        self.noise_old_l = None
+        self.noise_old_r = None
+        self.noise_old_color = None
+        self.xfade_left = 0
+        self.xfade_frames = 0
+        # Fade-out timer (TIMER <minutes>), off by default.
+        self.timer_dur = None          # seconds; None = no timer armed
+        self.timer_dur_frames = 0
+        self.timer_fade_frames = 0
+        self.timer_start = 0           # frame the timer was armed at
+        self.timer_done = False        # set when the timer fired (exit 3)
+        self.master_env = 1.0          # timer/restore envelope on the mix
+        self.master_restore = None     # (value, frame) while restoring
+        self.master_restore_frames = 0
         # Own generators for the focus/breathe voices — never shared with,
         # and never amplitude-modulating, the noise/rain beds.
         self.pink = Pink()
@@ -508,6 +796,141 @@ class Engine:
 
     def set_noise(self, on: bool) -> None:
         self.noise_wanted = 1.0 if on else 0.0
+
+    def _rebuild_bed(self, color: str) -> None:
+        """Swap in a fresh generator pair for `color`.
+
+        When the bed is inaudible the swap is instant — nothing is
+        audible to click. When a crossfade is already running, the
+        incoming bed (what the ear is hearing) is promoted to outgoing
+        and a fresh ramp starts. Otherwise the old bed keeps running and
+        crossfades out over ~50 ms; both beds are loudness-matched to
+        brown, so the level does not jump.
+        """
+        if self.noise_old_l is not None:
+            # A crossfade is already running: promote the incoming bed to
+            # outgoing and restart the ramp toward the newest color.
+            self.noise_old_l, self.noise_old_r = self.noise_l, self.noise_r
+            self.noise_old_color = self.noise_color
+            self.noise_l, self.noise_r = make_noise_pair(color, self.mask_freq)
+            self.noise_color = color
+            self.xfade_frames = max(1, int(NOISE_XFADE_SEC * RATE))
+            self.xfade_left = self.xfade_frames
+            return
+        if self.noise_gain <= 0.0001:
+            # Silent: swap in place, nothing to crossfade.
+            self.noise_old_l = None
+            self.noise_old_r = None
+            self.noise_old_color = None
+            self.noise_l, self.noise_r = make_noise_pair(color, self.mask_freq)
+            self.noise_color = color
+            self.xfade_left = 0
+            self.xfade_frames = 0
+            return
+        self.noise_old_l = self.noise_l
+        self.noise_old_r = self.noise_r
+        self.noise_old_color = self.noise_color
+        self.noise_l, self.noise_r = make_noise_pair(color, self.mask_freq)
+        self.noise_color = color
+        self.xfade_frames = max(1, int(NOISE_XFADE_SEC * RATE))
+        self.xfade_left = self.xfade_frames
+
+    def set_noise_color(self, color: str) -> bool:
+        """Noise bed color: brown|pink|white|gray|mask|notch. Unknown
+        values are ignored. Switching is click-free and volume-neutral:
+        the beds are loudness-matched and crossfaded over ~50 ms."""
+        c = str(color).strip().lower()
+        if c not in NOISE_COLORS:
+            return False
+        if c != self.noise_color:
+            self._rebuild_bed(c)
+        return True
+
+    def set_mask_freq(self, hz: float) -> bool:
+        """Mask/notch center frequency, clamped to 2000–12000 Hz. Only
+        rebuilds the bed when the active color actually uses it; the
+        rebuild crossfades like a color switch."""
+        if not math.isfinite(hz):
+            return False
+        hz = min(MAX_MASK_FREQ, max(MIN_MASK_FREQ, hz))
+        if abs(hz - self.mask_freq) < 0.01:
+            return True
+        self.mask_freq = hz
+        if self.noise_color in ("mask", "notch"):
+            self._rebuild_bed(self.noise_color)
+        return True
+
+    def set_timer(self, minutes: float) -> bool:
+        """Fade-out timer: after `minutes` the whole mix fades to silence
+        over the final 30 s (raised cosine, or over the whole duration
+        when shorter) and the engine stops cleanly — run_live/run_raw
+        then exit with EXIT_TIMER so the shell knows not to respawn.
+        0 cancels; a fade already in progress is restored smoothly.
+        A new timer replaces the old one. Unknown/negative ignored."""
+        try:
+            m = float(minutes)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(m) or m < 0.0:
+            return False
+        if m == 0.0:
+            self._cancel_timer()
+            return True
+        dur = m * 60.0
+        self.timer_dur = dur
+        self.timer_start = self.frame
+        self.timer_dur_frames = max(1, int(dur * RATE))
+        self.timer_fade_frames = max(1, int(min(TIMER_FADE_SEC, dur) * RATE))
+        if self.master_env < 1.0 and self.master_restore is None and not self.stopping:
+            # Re-armed while a restore was mid-flight: keep ramping back.
+            self.master_restore = (self.master_env, self.frame)
+            self.master_restore_frames = max(1, int(TIMER_RESTORE_SEC * RATE))
+        return True
+
+    def _cancel_timer(self) -> None:
+        had_timer = self.timer_dur is not None
+        self.timer_dur = None
+        self.timer_dur_frames = 0
+        self.timer_fade_frames = 0
+        self.timer_start = 0
+        self.timer_done = False
+        if had_timer and self.master_env < 1.0 and not self.stopping:
+            # A fade had begun: restore full level smoothly.
+            self.master_restore = (self.master_env, self.frame)
+            self.master_restore_frames = max(1, int(TIMER_RESTORE_SEC * RATE))
+
+    def _step_master(self) -> float:
+        """Advance the timer/restore master envelope; returns its value.
+
+        1.0 normally. While a TIMER runs, the final `timer_fade_frames`
+        follow a raised cosine down to exactly 0 at the deadline, then
+        the engine stops (same as STOP). After a cancel, the level
+        ramps back to 1 over TIMER_RESTORE_SEC."""
+        if self.timer_dur is not None:
+            elapsed = self.frame - self.timer_start
+            fade_at = self.timer_dur_frames - self.timer_fade_frames
+            if elapsed >= self.timer_dur_frames:
+                self.master_env = 0.0
+                self.master_restore = None
+                if not self.stopping:
+                    self.timer_done = True
+                    self.request_stop()
+                return 0.0
+            if elapsed >= fade_at:
+                self.master_env = 1.0 - raised_cosine(
+                    (elapsed - fade_at) / self.timer_fade_frames)
+                self.master_restore = None
+                return self.master_env
+        if self.master_env < 1.0 and self.master_restore is not None:
+            rt = self.frame - self.master_restore[1]
+            if rt >= self.master_restore_frames:
+                self.master_env = 1.0
+                self.master_restore = None
+            else:
+                v0, f0 = self.master_restore
+                self.master_env = v0 + (1.0 - v0) * raised_cosine(
+                    rt / self.master_restore_frames)
+        return self.master_env
 
     def set_rain(self, on: bool) -> None:
         self.rain_wanted = 1.0 if on else 0.0
@@ -609,12 +1032,21 @@ class Engine:
         inv_two_pi = 1.0 / TWO_PI
         iso_k = 1.0 / 0.15  # pulse rise/fall covers 15% of the beat cycle
         rng = self.rng.uniform
-        brown_l = self.brown_l.tick
-        brown_r = self.brown_r.tick
+        # Active bed for the current color, plus the outgoing bed while a
+        # color switch crossfades. Both are loudness-matched to brown.
+        bed_l = self.noise_l.tick
+        bed_r = self.noise_r.tick
+        old_l = self.noise_old_l.tick if self.noise_old_l is not None else None
+        old_r = self.noise_old_r.tick if self.noise_old_r is not None else None
+        bed_gain = NOISE_AMP * NOISE_GAINS[self.noise_color]
+        old_gain = NOISE_AMP * NOISE_GAINS[self.noise_old_color] if old_l is not None else 0.0
+        xf_frames = self.xfade_frames
+        xf_left = self.xfade_left
         pink_tick = self.pink.tick
         brown_v = self.brown_v.tick
         rain_tick = self.rain_loop.tick
         fade_out_frames = max(1, int(TONE_FADE_OUT_SEC * RATE))
+        timer_armed = self.timer_dur is not None
         voice = self.voice
         # Binaural beats stop fusing above ~30 Hz — an L/R offset that fast
         # is heard as two tones, not one beat. So in binaural mode a beat
@@ -736,9 +1168,24 @@ class Engine:
                 right = sin(self.phase_r) * TONE_AMP * self.tone_gain * self.volume_gain
 
             if self.noise_gain > 0.0001:
-                gain = NOISE_AMP * self.noise_gain * self.noise_vol_gain
-                left += brown_l(rng()) * gain
-                right += brown_r(rng()) * gain
+                g = self.noise_gain * self.noise_vol_gain
+                gn = bed_gain * g
+                if old_l is not None and xf_left > 0:
+                    go = old_gain * g
+                    xf_left -= 1
+                    w = raised_cosine(1.0 - xf_left / xf_frames)
+                    left += (1.0 - w) * go * old_l(rng()) + w * gn * bed_l(rng())
+                    right += (1.0 - w) * go * old_r(rng()) + w * gn * bed_r(rng())
+                    if xf_left <= 0:
+                        # Crossfade done: drop the outgoing bed.
+                        self.noise_old_l = None
+                        self.noise_old_r = None
+                        self.noise_old_color = None
+                        self.xfade_frames = 0
+                else:
+                    left += gn * bed_l(rng())
+                    right += gn * bed_r(rng())
+            self.xfade_left = xf_left
 
             if self.rain_gain > 0.0001:
                 gain = RAIN_AMP * self.rain_gain * self.rain_vol_gain
@@ -746,8 +1193,15 @@ class Engine:
                 left += rl * gain
                 right += rr * gain
 
-            left = math.tanh(left * env)
-            right = math.tanh(right * env)
+            # Timer envelope: 1 normally; the final 30 s of a TIMER fade
+            # to 0 on a raised cosine; a cancelled fade restores to 1.
+            if timer_armed or self.master_env < 1.0:
+                menv = self._step_master()
+            else:
+                menv = 1.0
+
+            left = math.tanh(left * env * menv)
+            right = math.tanh(right * env * menv)
             append(int(clamp(left) * 32767.0))
             append(int(clamp(right) * 32767.0))
 
@@ -837,6 +1291,27 @@ def apply_command(engine: Engine, line: str) -> None:
             engine.set_rain_volume(float(parts[1]))
         except ValueError:
             return
+        return
+    if op == "NOISECOLOR" and len(parts) >= 2:
+        # Unknown colors are ignored (set_noise_color validates).
+        engine.set_noise_color(parts[1])
+        return
+    if op == "MASKFREQ" and len(parts) >= 2:
+        try:
+            engine.set_mask_freq(float(parts[1]))
+        except ValueError:
+            return
+        return
+    if op == "TIMER" and len(parts) >= 2:
+        arg = parts[1].strip().lower()
+        if arg in ("off", "none"):
+            engine.set_timer(0.0)
+            return
+        try:
+            engine.set_timer(float(arg))
+        except ValueError:
+            return
+        return
 
 
 def stdin_loop(cmd_queue: queue.Queue[str]) -> None:
@@ -880,7 +1355,7 @@ def run_raw(engine: Engine, duration: float, sink) -> int:
         sink.flush()
     except BrokenPipeError:
         return 0
-    return 0
+    return EXIT_TIMER if engine.timer_done else 0
 
 
 def run_live(engine: Engine, duration: float) -> int:
@@ -964,11 +1439,20 @@ def run_live(engine: Engine, duration: float) -> int:
         except subprocess.TimeoutExpired:
             player.kill()
             player.wait()
+    # A timer expiry is a deliberate, clean stop: signal it with a
+    # distinct exit code so the shell does not respawn the generator.
+    if engine.timer_done:
+        return EXIT_TIMER
     return status
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if os.environ.get("BINAURAL_CALIBRATE") == "1":
+        # Dev helper: print refreshed loudness-match gains and exit.
+        for color, gain in measure_noise_gains().items():
+            print(f"    \"{color}\": {gain:.4f},")
+        return 0
     if args.carrier <= 0 or args.beat <= 0:
         sys.stderr.write("binaural: carrier and beat must be positive\n")
         return 2

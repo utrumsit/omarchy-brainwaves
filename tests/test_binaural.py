@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import array
 import importlib.util
+import io
 import math
 import os
 import struct
@@ -300,6 +301,17 @@ class TestSteadyBed(unittest.TestCase):
         bed = [m - t for m, t in zip(mix_left, tones_left)]
         rms = self._rms_windows(bed)
         self.assertLess(max(rms) / min(rms), 1.08)
+        self.assertLess(self._beat_rate_component(rms), self.MAX_BEAT_COMPONENT)
+
+    def test_gray_bed_flat_with_tones(self):
+        # Slice 3: a new color must keep the bed steady under tones too.
+        eng = B.Engine(200.0, 10.0, noise=True, seed=1, tones=True)
+        B.apply_command(eng, "NOISECOLOR gray")
+        eng.set_volume(1.0)
+        eng.render(int(B.RATE * 0.5))  # warm up every gain
+        left, _ = self._render_lr(eng, 4.0)
+        rms = self._rms_windows(left)
+        self.assertEqual(len(rms), 160)
         self.assertLess(self._beat_rate_component(rms), self.MAX_BEAT_COMPONENT)
 
 
@@ -628,6 +640,314 @@ class TestBreatheVoice(_RenderMixin, unittest.TestCase):
         ratio = rb / rn
         self.assertGreater(ratio, 1.0 / 1.41)
         self.assertLess(ratio, 1.41)
+
+
+# --- Slice 3: noise colors, mask/notch, fade-out timer -------------------
+
+_OCT_CENTERS = [125, 250, 500, 1000, 2000, 4000, 8000]
+_BAND_CACHE: dict = {}
+_SPECTRAL_CACHE: dict = {}
+
+
+def _bed_left(eng, color, seconds=4.0, warm=0.3):
+    """Render the noise bed (tones off) and return the left channel."""
+    B.apply_command(eng, "NOISE on")
+    if color:
+        B.apply_command(eng, "NOISECOLOR " + color)
+    if warm > 0:
+        eng.render(int(B.RATE * warm))
+    data = eng.render(int(B.RATE * seconds))
+    s = array.array("h")
+    s.frombytes(data)
+    return list(s[0::2])
+
+
+def _band_power_db(x, hz, rate, win=4096):
+    """Hann-windowed power at `hz`, averaged over non-overlapping windows.
+
+    Cosine/sine tables are cached per (hz, rate, win) so the octave-band
+    sweep stays quick enough for unittest runs.
+    """
+    key = (hz, rate, win)
+    if key not in _SPECTRAL_CACHE:
+        c = []
+        s = []
+        sw = 0.0
+        for i in range(win):
+            w = 0.5 - 0.5 * math.cos(2.0 * math.pi * i / (win - 1))
+            c.append(math.cos(2.0 * math.pi * hz * i / rate) * w)
+            s.append(math.sin(2.0 * math.pi * hz * i / rate) * w)
+            sw += w * w
+        _SPECTRAL_CACHE[key] = (c, s, sw)
+    c, s, sw = _SPECTRAL_CACHE[key]
+    n = len(x) // win
+    total = 0.0
+    for s0 in range(0, n * win, win):
+        re = 0.0
+        im = 0.0
+        for i in range(win):
+            v = x[s0 + i]
+            re += v * c[i]
+            im -= v * s[i]
+        total += (re * re + im * im) / sw
+    return 10.0 * math.log10(total / n + 1e-30)
+
+
+def _bed_bands(color, hzs, seconds=4.0, mask_freq=None):
+    """Cached octave-band power table for one noise color."""
+    key = (color, tuple(hzs), seconds, mask_freq)
+    if key in _BAND_CACHE:
+        return _BAND_CACHE[key]
+    eng = B.Engine(200.0, 10.0, noise=False, seed=7, tones=False)
+    if mask_freq is not None:
+        B.apply_command(eng, f"MASKFREQ {mask_freq}")
+    left = _bed_left(eng, color, seconds=seconds)
+    pw = {f: _band_power_db(left, f, B.RATE) for f in hzs}
+    _BAND_CACHE[key] = pw
+    return pw
+
+
+def _slope_db_per_oct(pw, centers):
+    xs = [math.log2(f) for f in centers]
+    mx = sum(xs) / len(xs)
+    my = sum(pw) / len(pw)
+    num = sum((a - mx) * (b - my) for a, b in zip(xs, pw))
+    den = sum((a - mx) ** 2 for a in xs)
+    return num / den
+
+
+class TestNoiseColors(unittest.TestCase):
+    def test_engine_defaults(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1)
+        self.assertEqual(eng.noise_color, "brown")
+        self.assertAlmostEqual(eng.mask_freq, 6000.0, places=6)
+
+    def test_loudness_match_within_1db(self):
+        # Beds only, tones off: every color's RMS must land within ~1 dB
+        # of the brown bed so switching colors never jumps in volume.
+        base = None
+        for color in B.NOISE_COLORS:
+            eng = B.Engine(200.0, 10.0, noise=False, seed=7, tones=False)
+            left = _bed_left(eng, color, seconds=4.0)
+            rms = math.sqrt(sum(v * v for v in left) / len(left))
+            if base is None:
+                base = rms
+            db = 20.0 * math.log10(rms / base)
+            self.assertLess(abs(db), 1.0, f"{color} is {db:+.2f} dB vs brown")
+
+    def test_noise_color_command_parsing(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1)
+        for color in B.NOISE_COLORS:
+            B.apply_command(eng, "NOISECOLOR " + color)
+            self.assertEqual(eng.noise_color, color)
+        # Case-insensitive.
+        B.apply_command(eng, "NOISECOLOR PINK")
+        self.assertEqual(eng.noise_color, "pink")
+        # Unknown / malformed values are ignored.
+        B.apply_command(eng, "NOISECOLOR bogus")
+        self.assertEqual(eng.noise_color, "pink")
+        B.apply_command(eng, "NOISECOLOR")
+        self.assertEqual(eng.noise_color, "pink")
+
+    def test_mask_freq_clamp_and_parse(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1)
+        self.assertAlmostEqual(eng.mask_freq, 6000.0, places=6)
+        B.apply_command(eng, "MASKFREQ 3000")
+        self.assertAlmostEqual(eng.mask_freq, 3000.0, places=6)
+        B.apply_command(eng, "MASKFREQ 500")
+        self.assertAlmostEqual(eng.mask_freq, 2000.0, places=6)
+        B.apply_command(eng, "MASKFREQ 99999")
+        self.assertAlmostEqual(eng.mask_freq, 12000.0, places=6)
+        # Non-numeric / missing are ignored.
+        B.apply_command(eng, "MASKFREQ abc")
+        self.assertAlmostEqual(eng.mask_freq, 12000.0, places=6)
+        B.apply_command(eng, "MASKFREQ")
+        self.assertAlmostEqual(eng.mask_freq, 12000.0, places=6)
+
+    def test_color_switch_does_not_click(self):
+        # The max sample jump around a switch must not be much larger than
+        # the destination color's own normal jump — the ~50 ms crossfade
+        # between loudness-matched beds adds no click.
+        for target in ("pink", "white", "gray", "mask", "notch"):
+            solo_eng = B.Engine(200.0, 10.0, noise=False, seed=7, tones=False)
+            solo = _bed_left(solo_eng, target, seconds=1.5)
+            solo_jump = max(abs(b - a) for a, b in zip(solo, solo[1:]))
+
+            sw_eng = B.Engine(200.0, 10.0, noise=False, seed=7, tones=False)
+            B.apply_command(sw_eng, "NOISE on")
+            sw_eng.render(int(B.RATE * 0.3))
+            B.apply_command(sw_eng, "NOISECOLOR " + target)
+            seg = _bed_left(sw_eng, None, seconds=1.5, warm=0.0)
+            sw_jump = max(abs(b - a) for a, b in zip(seg, seg[1:]))
+            self.assertLessEqual(
+                sw_jump, solo_jump * 1.5 + 64,
+                f"brown->{target}: jump {sw_jump} vs solo {solo_jump}")
+
+    def test_color_switch_crossfades_then_releases_old_bed(self):
+        # Regression: the crossfade counter must start at the full ramp
+        # length, otherwise the switch is instant and the outgoing bed is
+        # never released.
+        eng = B.Engine(200.0, 10.0, noise=False, seed=7, tones=False)
+        B.apply_command(eng, "NOISE on")
+        eng.render(int(B.RATE * 0.3))
+        B.apply_command(eng, "NOISECOLOR pink")
+        self.assertIsNotNone(eng.noise_old_l)
+        self.assertEqual(eng.xfade_left, eng.xfade_frames)
+        self.assertGreater(eng.xfade_frames, int(B.RATE * 0.03))
+        eng.render(int(B.RATE * 0.02))  # ~20 ms in: still crossfading
+        self.assertIsNotNone(eng.noise_old_l)
+        self.assertGreater(eng.xfade_left, 0)
+        eng.render(int(B.RATE * 0.1))  # past ~50 ms: outgoing bed dropped
+        self.assertIsNone(eng.noise_old_l)
+        self.assertEqual(eng.xfade_left, 0)
+
+    def test_bed_channels_decorrelated(self):
+        # Each ear runs its own generator instance, like the brown bed.
+        for color in ("brown", "pink", "white", "gray"):
+            eng = B.Engine(200.0, 10.0, noise=False, seed=7, tones=False)
+            B.apply_command(eng, "NOISE on")
+            B.apply_command(eng, "NOISECOLOR " + color)
+            eng.render(int(B.RATE * 0.3))
+            data = eng.render(int(B.RATE * 6.0))
+            s = array.array("h")
+            s.frombytes(data)
+            left = list(s[0::2])
+            right = list(s[1::2])
+            n = len(left)
+            ml = sum(left) / n
+            mr = sum(right) / n
+            cov = sum((a - ml) * (b - mr) for a, b in zip(left, right))
+            vl = math.sqrt(sum((a - ml) ** 2 for a in left))
+            vr = math.sqrt(sum((b - mr) ** 2 for b in right))
+            corr = cov / (vl * vr)
+            # Brown's long correlation time leaves ~±0.04 of chance slack
+            # even over 6 s; 0.1 still separates decorrelated ears from a
+            # shared generator (which would correlate at ~1.0).
+            self.assertLess(abs(corr), 0.1, f"{color} ears correlated: {corr:.3f}")
+
+
+class TestSpectralSlope(unittest.TestCase):
+    def test_white_roughly_flat(self):
+        pw = _bed_bands("white", _OCT_CENTERS)
+        slope = _slope_db_per_oct([pw[f] for f in _OCT_CENTERS], _OCT_CENTERS)
+        self.assertLess(abs(slope), 1.5)
+
+    def test_pink_minus_3db_per_oct(self):
+        pw = _bed_bands("pink", _OCT_CENTERS)
+        slope = _slope_db_per_oct([pw[f] for f in _OCT_CENTERS], _OCT_CENTERS)
+        self.assertLess(abs(slope + 3.0), 1.5)
+
+    def test_brown_minus_6db_per_oct(self):
+        pw = _bed_bands("brown", _OCT_CENTERS)
+        slope = _slope_db_per_oct([pw[f] for f in _OCT_CENTERS], _OCT_CENTERS)
+        self.assertLess(abs(slope + 6.0), 2.0)
+
+    def test_gray_dips_where_the_ear_is_sensitive(self):
+        # Gray shapes white toward the inverse ISO-226 contour: relatively
+        # less energy around 2–5 kHz (normalized at low frequency), and
+        # relatively more up high (the 8–12 kHz lift).
+        gray = _bed_bands("gray", [250, 3000, 8000])
+        white = _bed_bands("white", [250, 3000, 8000])
+        r250 = gray[250] - white[250]
+        r3k = gray[3000] - white[3000]
+        r8k = gray[8000] - white[8000]
+        self.assertLess(r3k, r250 - 1.0)
+        self.assertGreater(r8k, r250)
+
+
+class TestMaskNotch(unittest.TestCase):
+    def test_mask_peaks_near_center(self):
+        pw = _bed_bands("mask", [1000, 6000, 12000])
+        self.assertGreater(pw[6000] - pw[1000], 15.0)
+        self.assertGreater(pw[6000] - pw[12000], 15.0)
+
+    def test_maskfreq_moves_the_peak(self):
+        pw = _bed_bands("mask", [1000, 3000, 6000, 12000], mask_freq=3000)
+        self.assertGreater(pw[3000] - pw[6000], 15.0)
+        self.assertGreater(pw[3000] - pw[12000], 15.0)
+        self.assertGreater(pw[3000] - pw[1000], 15.0)
+
+    def test_notch_attenuates_at_mask_freq(self):
+        pink = _bed_bands("pink", [1000, 6000])
+        notch = _bed_bands("notch", [1000, 6000])
+        # Relative to the 1 kHz reference, the notch's 6 kHz sits at least
+        # ~10 dB deeper than pink's.
+        depth = (pink[6000] - pink[1000]) - (notch[6000] - notch[1000])
+        self.assertGreater(depth, 10.0)
+
+
+class TestFadeTimer(unittest.TestCase):
+    def test_timer_fades_out_and_finishes(self):
+        # TIMER 0.01 = 0.6 s; shorter than 30 s, so the fade covers the
+        # whole duration. The level declines to ~0 and the engine finishes
+        # at about 0.6 s (+ the 40 ms stop fade).
+        eng = B.Engine(200.0, 10.0, noise=True, seed=7, tones=True)
+        B.apply_command(eng, "TIMER 0.01")
+        frames = 0
+
+        def render(n):
+            nonlocal frames
+            data = eng.render(n)
+            frames += n
+            return data
+
+        def rms_of(data):
+            s = array.array("h")
+            s.frombytes(data)
+            return math.sqrt(sum(v * v for v in s) / len(s))
+
+        mid = rms_of(render(int(B.RATE * 0.55)))
+        tail = rms_of(render(int(B.RATE * 0.05)))
+        self.assertGreater(mid, 100)
+        self.assertLess(tail, 0.05 * mid)
+        while not eng.finished() and frames < int(B.RATE * 2.0):
+            render(256)
+        self.assertTrue(eng.finished())
+        self.assertTrue(eng.timer_done)
+        self.assertGreaterEqual(frames / B.RATE, 0.55)
+        self.assertLessEqual(frames / B.RATE, 0.75)
+
+    def test_timer_off_cancels_mid_fade(self):
+        eng = B.Engine(200.0, 10.0, noise=True, seed=7, tones=True)
+        B.apply_command(eng, "NOISE on")
+        B.apply_command(eng, "TIMER 0.01")
+        eng.render(int(B.RATE * 0.55))
+        self.assertLess(eng.master_env, 0.5)  # mid-fade
+        B.apply_command(eng, "TIMER off")
+        self.assertIsNone(eng.timer_dur)
+        eng.render(int(B.RATE * 0.5))
+        # The fade is restored smoothly to full level.
+        self.assertAlmostEqual(eng.master_env, 1.0, places=3)
+        self.assertFalse(eng.timer_done)
+        self.assertFalse(eng.finished())
+
+    def test_timer_invalid_values_ignored(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1)
+        B.apply_command(eng, "TIMER bogus")
+        self.assertIsNone(eng.timer_dur)
+        B.apply_command(eng, "TIMER -5")
+        self.assertIsNone(eng.timer_dur)
+        B.apply_command(eng, "TIMER")
+        self.assertIsNone(eng.timer_dur)
+        B.apply_command(eng, "TIMER 0.01")
+        self.assertIsNotNone(eng.timer_dur)
+        B.apply_command(eng, "TIMER 0")
+        self.assertIsNone(eng.timer_dur)
+
+    def test_timer_replaces_previous(self):
+        eng = B.Engine(200.0, 10.0, noise=True, seed=7, tones=True)
+        B.apply_command(eng, "TIMER 30")
+        first = eng.timer_dur_frames
+        B.apply_command(eng, "TIMER 1")
+        self.assertAlmostEqual(eng.timer_dur, 60.0, places=3)
+        self.assertNotEqual(eng.timer_dur_frames, first)
+
+    def test_raw_run_exits_with_timer_code(self):
+        eng = B.Engine(200.0, 10.0, noise=True, seed=7, tones=False)
+        B.apply_command(eng, "TIMER 0.01")
+        code = B.run_raw(eng, 0.0, io.BytesIO())
+        self.assertEqual(B.EXIT_TIMER, 3)
+        self.assertEqual(code, B.EXIT_TIMER)
 
 
 if __name__ == "__main__":
