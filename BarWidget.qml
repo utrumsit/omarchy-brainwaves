@@ -14,10 +14,10 @@ import "Beats.js" as Beats
 //   in popup      arrows move focus; Enter/Space activates; Esc closes
 BarWidget {
   id: root
-  moduleName: "callum.binaural"
+  moduleName: "utrumsit.brainwaves"
 
   readonly property var beats: bar && bar.shell && typeof bar.shell.serviceFor === "function"
-    ? bar.shell.serviceFor("callum.binaural") : null
+    ? bar.shell.serviceFor("utrumsit.brainwaves") : null
   readonly property bool ready: beats !== null && beats !== undefined
   readonly property bool playing: ready ? beats.playing : false
   readonly property bool noise: ready ? beats.noise : Beats.DEFAULT_NOISE
@@ -32,7 +32,7 @@ BarWidget {
   readonly property real carrierHz: ready ? beats.carrierHz : Beats.DEFAULT_CARRIER
   readonly property real carrierLevel: Beats.levelFromCarrier(carrierHz)
   readonly property real beatHz: ready ? beats.beatHz : 10
-  readonly property string presetName: ready ? beats.presetName : "Binaural"
+  readonly property string presetName: ready ? beats.presetName : "Brainwaves"
   readonly property string effect: ready ? beats.effect : ""
   readonly property string beatText: ready ? beats.beatText : ""
   readonly property var presets: ready ? beats.presets : Beats.PRESETS
@@ -46,14 +46,14 @@ BarWidget {
   readonly property color iconColor: root.sounding ? root.accent : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
 
   readonly property string tooltip: {
-    if (!root.ready) return "Binaural beats"
+    if (!root.ready) return "Brainwaves beats"
     if (root.playing)
       return root.presetName + " · " + root.effect + " · " + root.beatText
              + (root.noiseLive ? " · noise" : "")
              + (root.rainLive ? " · rain" : "")
-    if (root.muted) return "Binaural — muted, right-click to restore"
-    if (root.sounding) return "Binaural — right-click to mute all"
-    return "Binaural — click for presets (arrows + Enter in popup); right-click mutes/restores all"
+    if (root.muted) return "Brainwaves — muted, right-click to restore"
+    if (root.sounding) return "Brainwaves — right-click to mute all"
+    return "Brainwaves — click for presets (arrows + Enter in popup); right-click mutes/restores all"
   }
 
   property bool popupOpen: false
@@ -247,7 +247,7 @@ BarWidget {
   }
 
   IpcHandler {
-    target: "callum.binaural"
+    target: "utrumsit.brainwaves"
     function open(): void { root.open() }
     function close(): void { root.close() }
     function toggle(): void { root.togglePanel() }
@@ -588,7 +588,7 @@ BarWidget {
               x: 0
               y: titleLine.lift
               textFormat: Text.PlainText
-              text: root.playing ? root.presetName : "Binaural"
+              text: root.playing ? root.presetName : "Brainwaves"
               color: root.fg
               font.family: root.fontFamily
               font.pixelSize: Style.font.title

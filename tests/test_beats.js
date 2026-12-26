@@ -56,8 +56,8 @@ ok("rain volume from percent", Math.abs(B.config({ rainVolume: 40 }).rainVolume 
 ok("noise can be off", B.config({ noise: false }).noise === false);
 ok("preset from entry", B.config({ preset: "theta" }).preset === "theta");
 ok("findEntry in bar layout", (() => {
-  const cfg = { bar: { layout: { right: [{ id: "callum.binaural", preset: "beta", noise: false }] } } };
-  const e = B.findEntry(cfg, "callum.binaural");
+  const cfg = { bar: { layout: { right: [{ id: "utrumsit.brainwaves", preset: "beta", noise: false }] } } };
+  const e = B.findEntry(cfg, "utrumsit.brainwaves");
   return e && e.preset === "beta" && e.noise === false;
 })());
 ok("beats are unique and ordered", (() => {

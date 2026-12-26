@@ -4,7 +4,7 @@ import Quickshell.Io
 import qs.Commons
 import "Beats.js" as Beats
 
-// One generator process → one PipeWire stream (application.name=Binaural).
+// One generator process → one PipeWire stream (application.name=Brainwaves).
 // Tones, brown noise, and rain are mixed inside Python. No mpv / MPRIS.
 // Process starts only while something is sounding; STOP tears it down.
 Item {
@@ -13,7 +13,7 @@ Item {
   property var shell: null
   property var manifest: null
 
-  readonly property string pluginId: "callum.binaural"
+  readonly property string pluginId: "utrumsit.brainwaves"
   readonly property string sourceDir: {
     if (manifest && manifest.__sourceDir)
       return String(manifest.__sourceDir).replace(/^file:\/\//, "").replace(/\/$/, "")
@@ -51,11 +51,11 @@ Item {
   property bool snapRain: false
 
   readonly property var preset: Beats.resolvePreset(presetId)
-  readonly property string presetName: preset ? preset.name : "Binaural"
+  readonly property string presetName: preset ? preset.name : "Brainwaves"
   readonly property string effect: preset ? preset.effect : ""
   readonly property real beatHz: preset ? preset.beat : 10
   readonly property string beatText: Beats.beatLabel(beatHz)
-  readonly property string statusLabel: playing ? presetName : "Binaural"
+  readonly property string statusLabel: playing ? presetName : "Brainwaves"
   readonly property bool sounding: playing || noiseLive || rainLive
 
   function persist() {
@@ -424,7 +424,7 @@ Item {
   }
 
   IpcHandler {
-    target: "binaural"
+    target: "brainwaves"
 
     function status(): string { return root.statusJson() }
     function play(id: string): string { root.play(id); return root.statusJson() }

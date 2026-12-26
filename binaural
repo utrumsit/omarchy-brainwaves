@@ -2,8 +2,8 @@
 """Stream stereo binaural beats (+ optional brown noise + rain bed) to PipeWire.
 
 Left ear is the carrier, right ear is carrier + beat. Headphones required.
-While tones play, noise/rain get subtle AM at the beat rate (synced bed).
-One pw-play stream (application.name=Binaural). Rain is mixed in-process from
+The noise/rain beds stay completely steady whether or not tones play.
+One pw-play stream (application.name=Brainwaves). Rain is mixed in-process from
 a decoded Moodist light-rain PCM loop — no mpv, no MPRIS.
 
 Stdin commands (live mode):
@@ -62,11 +62,6 @@ NOISE_AMP = 0.25 * (10 ** (-4.0 / 20.0)) * (80 / 42)
 # stream as a bed under tones/noise; 0.50 keeps perceived level in the
 # same ballpark once rain_vol_gain and PLAY_VOLUME are applied.
 RAIN_AMP = 0.50
-# Subtle AM of noise/rain at the binaural beat rate (synced-bed /
-# soft-isochronic trick). Depth is peak deviation around 1.0 so the
-# bed pulses with the beat without swallowing it. Only while tones
-# are audible — no free-running pulse when beats are off.
-BED_BEAT_AM_DEPTH = 0.15
 TONE_FADE_IN_SEC = 0.04
 TONE_FADE_OUT_SEC = 0.04
 NOISE_RAMP_SEC = 0.05
@@ -175,7 +170,7 @@ def player_command() -> list[str] | None:
     if shutil.which("pw-play"):
         # pw-play defaults to --media-role Music; pin Event so WirePlumber
         # does not treat this ambient generator like a media player / MPRIS
-        # candidate. Still shows as application.name=Binaural in the Audio panel
+        # candidate. Still shows as application.name=Brainwaves in the Audio panel
         # while we are actually writing PCM.
         return [
             "pw-play",
@@ -186,8 +181,8 @@ def player_command() -> list[str] | None:
             "--volume", PLAY_VOLUME,
             "--latency", "16ms",
             "--media-role", "Event",
-            "-P", "media.name=Binaural",
-            "-P", "application.name=Binaural",
+            "-P", "media.name=Brainwaves",
+            "-P", "application.name=Brainwaves",
             "-",
         ]
     if shutil.which("paplay"):
@@ -198,8 +193,8 @@ def player_command() -> list[str] | None:
             f"--rate={RATE}",
             f"--channels={CHANNELS}",
             f"--volume={int(float(PLAY_VOLUME) * 65536)}",
-            "--stream-name=Binaural",
-            "--client-name=Binaural",
+            "--stream-name=Brainwaves",
+            "--client-name=Brainwaves",
         ]
     return None
 
@@ -209,7 +204,7 @@ def rain_cache_dir() -> str:
     base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
         os.path.expanduser("~"), ".cache"
     )
-    return os.path.join(base, "callum.binaural", "rain")
+    return os.path.join(base, "utrumsit.brainwaves", "rain")
 
 
 def ensure_private_cache_dir(path: str) -> bool:
@@ -544,24 +539,13 @@ class Engine:
             left = sin(self.phase_l) * TONE_AMP * self.tone_gain * self.volume_gain
             right = sin(self.phase_r) * TONE_AMP * self.tone_gain * self.volume_gain
 
-            # Bed AM at exact beat Hz while tones are up — same LFO both ears
-            # so the pulse locks to the perceived binaural rate (not FM/ring).
-            bed_mod = 1.0
-            if self.tone_gain > 0.0001 and self.inc_beat > 0.0:
-                # Depth tracks tone amplitude volume — ducking the wave
-                # ducks the bed pulse toward 0.
-                bed_mod = 1.0 + (
-                    BED_BEAT_AM_DEPTH * self.tone_gain * self.volume_gain
-                    * sin(self.phase_beat)
-                )
-
             if self.noise_gain > 0.0001:
-                gain = NOISE_AMP * self.noise_gain * self.noise_vol_gain * bed_mod
+                gain = NOISE_AMP * self.noise_gain * self.noise_vol_gain
                 left += brown_l(rng()) * gain
                 right += brown_r(rng()) * gain
 
             if self.rain_gain > 0.0001:
-                gain = RAIN_AMP * self.rain_gain * self.rain_vol_gain * bed_mod
+                gain = RAIN_AMP * self.rain_gain * self.rain_vol_gain
                 rl, rr = rain_tick()
                 left += rl * gain
                 right += rr * gain

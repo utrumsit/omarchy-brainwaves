@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import array
 import importlib.util
 import math
 import os
@@ -184,43 +185,122 @@ class TestCarrier(unittest.TestCase):
         self.assertTrue(any(abs(s) > 100 for s in samples))
 
 
-class TestBedBeatAm(unittest.TestCase):
-    def test_bed_am_locks_to_beat(self):
-        """Noise bed envelope peaks once per beat cycle while tones are on."""
-        beat = 10.0
-        eng = B.Engine(110.0, beat, noise=True, seed=1, tones=True, rain=False)
-        eng.set_tones(True)
-        eng.set_noise(True)
-        # Warm gains
-        eng.render(int(B.RATE * 0.1))
-        # Capture one side without tones: zero tone amp path by reading noise-dominated
-        # energy proxy — use phase_beat advance over one beat period.
-        frames = int(round(B.RATE / beat))
-        eng.phase_beat = 0.0
-        mods = []
-        # Reconstruct mod the same way as Engine.render
-        import math
-        for i in range(frames):
-            mod = 1.0 + B.BED_BEAT_AM_DEPTH * 1.0 * 1.0 * math.sin(eng.phase_beat)
-            mods.append(mod)
-            eng.phase_beat += eng.inc_beat
-        # Exactly one full cycle of the sine LFO across frames
-        self.assertAlmostEqual(eng.inc_beat * frames, B.TWO_PI, places=4)
-        self.assertGreater(max(mods), 1.10)
-        self.assertLess(min(mods), 0.90)
-        # Start and end near the same phase point (full period)
-        self.assertAlmostEqual(mods[0], mods[-1], places=2)
+class TestSteadyBed(unittest.TestCase):
+    """Beds must stay steady: no amplitude modulation at the beat rate,
+    with or without tones. Everything here is measured from rendered PCM.
 
-    def test_bed_am_tracks_tone_volume(self):
-        eng = B.Engine(110.0, 10.0, noise=True, seed=1, tones=True)
-        eng.tone_gain = 1.0
-        eng.volume_gain = 0.0
-        eng.phase_beat = math.pi / 2  # sin = 1
-        depth = B.BED_BEAT_AM_DEPTH * eng.tone_gain * eng.volume_gain
-        self.assertEqual(depth, 0.0)
-        eng.volume_gain = 1.0
-        depth = B.BED_BEAT_AM_DEPTH * eng.tone_gain * eng.volume_gain
-        self.assertAlmostEqual(depth, 0.15, places=6)
+    Raw max/min of 1200-sample windowed RMS cannot be used for the brown
+    noise bed: brown noise is an AR(1) with a ~250-sample correlation
+    time, so each 1200-sample window holds only ~5 effectively independent
+    samples and its own windowed RMS swings by a factor of ~4 (measured)
+    with or without any AM. Instead each test measures the relative
+    amplitude of the beat-rate component of the windowed-RMS series
+    (Goertzel at the beat frequency, 4 windows per beat cycle). The
+    removed bed AM pulsed the isolated bed envelope by ~12-13% (measured);
+    the steady bed's brown-noise floor measures <=1.4%, so 5% cleanly
+    separates steady from pulsing.
+    """
+
+    WINDOW = 1200            # samples; 40 windows per second at 48 kHz
+    WINDOWS_PER_SEC = 40
+    BEAT_HZ = 10.0
+    MAX_BEAT_COMPONENT = 0.05
+
+    def _render_lr(self, eng, seconds):
+        """Render to bytes, then to plain lists of left/right int16 samples."""
+        data = eng.render(int(B.RATE * seconds))
+        samples = array.array("h")
+        samples.frombytes(data)
+        if sys.byteorder == "big":
+            samples.byteswap()
+        return list(samples[0::2]), list(samples[1::2])
+
+    def _rms_windows(self, samples):
+        return [
+            math.sqrt(sum(s * s for s in samples[i:i + self.WINDOW]) / self.WINDOW)
+            for i in range(0, len(samples) - self.WINDOW + 1, self.WINDOW)
+        ]
+
+    def _beat_rate_component(self, series):
+        """Beat-rate amplitude of an RMS series, as a fraction of its mean."""
+        n = len(series)
+        mean = sum(series) / n
+        w = -2.0 * math.pi * self.BEAT_HZ / self.WINDOWS_PER_SEC
+        re = im = 0.0
+        for i, v in enumerate(series):
+            re += (v - mean) * math.cos(w * i)
+            im += (v - mean) * math.sin(w * i)
+        return 2.0 * math.hypot(re, im) / (n * mean)
+
+    def test_no_bed_am_constant(self):
+        self.assertFalse(hasattr(B, "BED_BEAT_AM_DEPTH"))
+
+    def test_noise_bed_flat_with_tones(self):
+        eng = B.Engine(200.0, 10.0, noise=True, seed=1, tones=True)
+        eng.set_volume(1.0)
+        eng.render(int(B.RATE * 0.5))  # warm up every gain
+        left, _ = self._render_lr(eng, 4.0)
+        rms = self._rms_windows(left)
+        self.assertEqual(len(rms), 160)  # 4 s of 1200-sample windows, none skipped
+        self.assertLess(self._beat_rate_component(rms), self.MAX_BEAT_COMPONENT)
+
+    def test_noise_bed_flat_with_tones_off_same_level(self):
+        warm = int(B.RATE * 0.5)
+
+        # Tones + noise, and a tones-only render from identical state (same
+        # seed, same warm-up) so phases line up; subtracting sample-by-sample
+        # isolates the noise bed.
+        eng_mix = B.Engine(200.0, 10.0, noise=True, seed=1, tones=True)
+        eng_mix.set_volume(1.0)
+        eng_mix.render(warm)
+        mix_left, _ = self._render_lr(eng_mix, 4.0)
+
+        eng_tones = B.Engine(200.0, 10.0, noise=False, seed=1, tones=True)
+        eng_tones.set_volume(1.0)
+        eng_tones.render(warm)
+        tones_left, _ = self._render_lr(eng_tones, 4.0)
+
+        bed = [m - t for m, t in zip(mix_left, tones_left)]
+        rms = self._rms_windows(bed)
+        self.assertLess(self._beat_rate_component(rms), self.MAX_BEAT_COMPONENT)
+
+        # Same level as a noise-only (tones off) render.
+        eng_solo = B.Engine(200.0, 10.0, noise=True, seed=1, tones=False)
+        eng_solo.render(warm)
+        solo_left, _ = self._render_lr(eng_solo, 4.0)
+        solo_rms = self._rms_windows(solo_left)
+        mean_bed = sum(rms) / len(rms)
+        mean_solo = sum(solo_rms) / len(solo_rms)
+        self.assertLess(abs(mean_bed - mean_solo) / mean_solo, 0.05)
+
+    def test_rain_bed_flat_with_tones(self):
+        # Deterministic synthetic rain: 2 s of stereo s16, 300 Hz at amplitude 8000.
+        frames = int(B.RATE * 2.0)
+        pcm_samples = array.array("h")
+        for i in range(frames):
+            v = int(8000 * math.sin(2.0 * math.pi * 300.0 * i / B.RATE))
+            pcm_samples.append(v)
+            pcm_samples.append(v)
+        if sys.byteorder == "big":
+            pcm_samples.byteswap()
+        rain_pcm = pcm_samples.tobytes()
+
+        warm = int(B.RATE * 0.5)
+        eng_mix = B.Engine(200.0, 10.0, noise=False, seed=1, tones=True,
+                           rain=True, rain_pcm=rain_pcm)
+        eng_mix.set_volume(1.0)
+        eng_mix.render(warm)
+        mix_left, _ = self._render_lr(eng_mix, 4.0)
+
+        eng_tones = B.Engine(200.0, 10.0, noise=False, seed=1, tones=True)
+        eng_tones.set_volume(1.0)
+        eng_tones.render(warm)
+        tones_left, _ = self._render_lr(eng_tones, 4.0)
+
+        bed = [m - t for m, t in zip(mix_left, tones_left)]
+        rms = self._rms_windows(bed)
+        self.assertLess(max(rms) / min(rms), 1.08)
+        self.assertLess(self._beat_rate_component(rms), self.MAX_BEAT_COMPONENT)
 
 
 
