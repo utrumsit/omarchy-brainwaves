@@ -95,6 +95,10 @@ in the middle: click to mute/unmute, drag to change volume. Drag the hero sine
 (top-left) to change **carrier Hz** (60–500). Pointer clicks sync the keyboard
 highlight to that control.
 
+A small **?** button tucked in just left of the noise icon — or the **?** key —
+swaps the preset grid for a one-screen gesture cheat sheet in place; the popup
+keeps its size. **Esc** closes the cheat sheet first, then the popup.
+
 Noise is generated in-process; rain is Moodist's **Light Rain** sample decoded
 once to PCM and mixed in the same stream (see `THIRD_PARTY.md`).
 
@@ -149,7 +153,8 @@ With the popup open:
 | Tab / Shift+Tab | Move focus forward / backward |
 | Shift+Up / Shift+Down (or Shift+K / Shift+J) | Nudge focused header control (carrier ±1 Hz, volumes ±1%; hold to ramp) |
 | Enter / Space | On/off for focused header control (tones / amplitude / noise / rain); play/toggle preset |
-| Esc | Close the popup |
+| `?` | Toggle the gesture cheat sheet (replaces the preset grid in place) |
+| Esc | Close the cheat sheet first; if it is not open, close the popup |
 
 Pointer clicks (preset / noise / rain) move the keyboard cursor to that control, but the focus ring only appears after you use the arrow keys (pointer use hides it).
 

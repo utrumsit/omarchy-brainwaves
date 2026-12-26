@@ -11,7 +11,9 @@ import "Beats.js" as Beats
 //
 //   left click    popup with the eight presets and bed controls
 //   right click   master mute / restore (tones + noise + rain)
-//   in popup      arrows move focus; Enter/Space activates; Esc closes
+//   in popup      arrows move focus; Enter/Space activates; "?" (or the
+//                 header ? button) swaps the grid for a gesture cheat
+//                 sheet; Esc closes the sheet first, then the popup
 BarWidget {
   id: root
   moduleName: "utrumsit.brainwaves"
@@ -60,6 +62,9 @@ BarWidget {
   }
 
   property bool popupOpen: false
+  // True while the popup shows the gesture cheat sheet in place of the
+  // preset grid ("?" button / "?" key). Reset on every open and close.
+  property bool helpOpen: false
 
   // Keyboard cursor. Header row (-1): carrier | volume | noise | rain.
   // Preset rows 0–3: 2-column grid. Focus rings only while keyboardNavActive.
@@ -90,25 +95,49 @@ BarWidget {
   readonly property real carrierStep: 1
   readonly property int headerIconH: Style.space(44)
   readonly property int headerValueH: Style.font.caption + Style.space(4)
+  // Preset grid footprint. The help sheet reuses this exact box, so
+  // swapping grid <-> cheat sheet cannot resize the popup. PresetTile's
+  // height and the preset column gap live here so both stay in sync.
+  readonly property int presetTileH: Style.space(76)
+  readonly property int presetColGap: Style.space(8)
+  readonly property int presetGridRows: presets.length > 0 ? presetMaxRow + 1 : 0
+  readonly property int presetGridHeight: presetGridRows * presetTileH
+    + Math.max(0, presetGridRows - 1) * presetColGap
 
   readonly property bool opened: popupOpen
   function open() {
     popupOpen = true
+    helpOpen = false
     keyboardNavActive = false
     resetCursor()
   }
   function close() {
     popupOpen = false
+    helpOpen = false
     keyboardNavActive = false
   }
   function togglePanel() {
     popupOpen = !popupOpen
+    helpOpen = false
     if (popupOpen) {
       keyboardNavActive = false
       resetCursor()
     } else {
       keyboardNavActive = false
     }
+  }
+  // "?" button / "?" key: swap the preset grid for the gesture cheat
+  // sheet in place (same footprint — the popup never resizes).
+  function toggleHelp() {
+    helpOpen = !helpOpen
+  }
+  // Esc: dismiss the cheat sheet first; only then the popup.
+  function dismiss() {
+    if (helpOpen) {
+      helpOpen = false
+      return
+    }
+    close()
   }
 
   function presetAt(row, col) {
@@ -298,7 +327,7 @@ BarWidget {
       return spec
     }
 
-    implicitHeight: Style.space(76)
+    implicitHeight: root.presetTileH
     radius: Style.cornerRadius
     // Do not clip — BorderOverlay AA sits on the edge and clip eats it.
     color: hasCursor
@@ -472,10 +501,12 @@ BarWidget {
     BinauralKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      onCloseRequested: root.close()
+      onCloseRequested: root.dismiss()
       onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
       onNudgeRequested: function(dir) { root.nudgeFocused(dir) }
       onActivateRequested: root.activateCursor()
+      // "?" anywhere in the popup toggles the gesture cheat sheet.
+      onTextKey: function(t) { if (t === "?") root.toggleHelp() }
 
     Column {
       id: column
@@ -706,6 +737,48 @@ BarWidget {
           anchors.top: parent.top
           spacing: Style.space(7)
 
+          // Compact "?" help toggle in the header's spare slot, just left
+          // of the beds. Click (or the "?" key) swaps the preset grid for
+          // the gesture cheat sheet in place — the flexing volume scope
+          // absorbs the width, so nothing else moves and the popup never
+          // grows.
+          Item {
+            id: helpToggle
+            width: Math.ceil(helpGlyph.implicitWidth) + Style.space(6)
+            height: root.headerIconH + root.headerValueH
+
+            Text {
+              id: helpGlyph
+              anchors.horizontalCenter: parent.horizontalCenter
+              anchors.top: parent.top
+              // Centered on the icon band, like the bed glyphs.
+              anchors.topMargin: Math.max(0, Math.round((root.headerIconH - height) / 2))
+              textFormat: Text.PlainText
+              text: "?"
+              // Dim at rest; brighter on hover, accent while the sheet is up.
+              color: root.helpOpen ? root.accent
+                : (helpToggleMouse.containsMouse ? root.fg : Qt.darker(root.fg, 1.4))
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              Behavior on color { ColorAnimation { duration: 100 } }
+            }
+
+            MouseArea {
+              id: helpToggleMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.toggleHelp()
+            }
+
+            PanelToolTip {
+              visible: helpToggleMouse.containsMouse
+              text: "Gestures & keys"
+              fontFamily: root.fontFamily
+            }
+          }
+
           FloorButton {
             on: root.noiseLive
             hasCursor: root.keyboardNavActive && root.cursorOnNoise()
@@ -759,39 +832,130 @@ BarWidget {
         }
       }
 
-      Row {
-        // Floor column widths so an odd leftover pixel cannot overlap the
-        // neighbor. A 1px overlap lets the selected fill cover the right
-        // column's left border (visible when a left-column preset is on).
-        id: presetRow
+      // Grid and cheat sheet share one fixed box (root.presetGridHeight),
+      // so swapping between them cannot resize the popup. height and
+      // implicitHeight are both pinned so the enclosing Column measures the
+      // same footprint whether the grid or the sheet is the visible child.
+      Item {
+        id: bodyArea
         width: parent.width
-        spacing: Style.space(10)
-        readonly property int colWidth: Math.max(1, Math.floor((width - spacing) / 2))
+        height: root.presetGridHeight
+        implicitHeight: root.presetGridHeight
 
-        Column {
-          width: presetRow.colWidth
-          spacing: Style.space(8)
+        Row {
+          // Floor column widths so an odd leftover pixel cannot overlap the
+          // neighbor. A 1px overlap lets the selected fill cover the right
+          // column's left border (visible when a left-column preset is on).
+          id: presetRow
+          visible: !root.helpOpen
+          width: parent.width
+          height: parent.height
+          spacing: Style.space(10)
+          readonly property int colWidth: Math.max(1, Math.floor((width - spacing) / 2))
 
-          Repeater {
-            model: root.leftPresets
-            PresetTile {
-              required property var modelData
-              width: parent.width
-              preset: modelData
+          Column {
+            width: presetRow.colWidth
+            spacing: root.presetColGap
+
+            Repeater {
+              model: root.leftPresets
+              PresetTile {
+                required property var modelData
+                width: parent.width
+                preset: modelData
+              }
+            }
+          }
+
+          Column {
+            width: presetRow.colWidth
+            spacing: root.presetColGap
+
+            Repeater {
+              model: root.rightPresets
+              PresetTile {
+                required property var modelData
+                width: parent.width
+                preset: modelData
+              }
             }
           }
         }
 
-        Column {
-          width: presetRow.colWidth
-          spacing: Style.space(8)
+        // Gesture cheat sheet — same width and height as the grid above,
+        // swapped in with visible: so the footprint never changes.
+        Item {
+          id: helpSheet
+          visible: root.helpOpen
+          width: parent.width
+          height: parent.height
 
-          Repeater {
-            model: root.rightPresets
-            PresetTile {
-              required property var modelData
+          // Widest label ("Bar icon") sets the shared label column, so
+          // every description starts at the same x.
+          Text {
+            id: helpLabelMetrics
+            visible: false
+            textFormat: Text.PlainText
+            text: "Bar icon"
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          Column {
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width
+            spacing: Style.space(12)
+
+            HelpEntry {
               width: parent.width
-              preset: modelData
+              labelWidth: helpLabelMetrics.implicitWidth
+              label: "Sine"
+              desc1: "drag carrier 60–500 Hz · right/double-click resets 200"
+            }
+
+            HelpEntry {
+              width: parent.width
+              labelWidth: helpLabelMetrics.implicitWidth
+              label: "Hz pill"
+              desc1: "click switches binaural/isochronic"
+            }
+
+            HelpEntry {
+              width: parent.width
+              labelWidth: helpLabelMetrics.implicitWidth
+              label: "Scope"
+              desc1: "click mute/unmute · drag for tone volume"
+            }
+
+            HelpEntry {
+              width: parent.width
+              labelWidth: helpLabelMetrics.implicitWidth
+              label: "Noise"
+              desc1: "click on/off · drag volume · scroll or right-click color"
+              desc2: "Shift+scroll sets mask/notch Hz"
+            }
+
+            HelpEntry {
+              width: parent.width
+              labelWidth: helpLabelMetrics.implicitWidth
+              label: "Rain"
+              desc1: "click on/off · drag or scroll volume"
+            }
+
+            HelpEntry {
+              width: parent.width
+              labelWidth: helpLabelMetrics.implicitWidth
+              label: "Bar icon"
+              desc1: "right-click mutes/restores all"
+            }
+
+            HelpEntry {
+              width: parent.width
+              labelWidth: helpLabelMetrics.implicitWidth
+              label: "Keys"
+              desc1: "arrows/hjkl move · Enter/Space toggle"
+              desc2: "Shift+Up/Down nudge · ? help"
             }
           }
         }
@@ -930,6 +1094,57 @@ BarWidget {
       visible: scrub.containsMouse && !scrub.dragging
       text: floor.tip
       fontFamily: root.fontFamily
+    }
+  }
+
+  // One cheat-sheet row: bold label + dim description (one or two short
+  // lines). labelWidth is shared by every row so descriptions align.
+  component HelpEntry: Row {
+    id: entry
+    property int labelWidth: 0
+    property string label: ""
+    property string desc1: ""
+    property string desc2: ""
+    spacing: Style.space(8)
+
+    Text {
+      width: entry.labelWidth
+      textFormat: Text.PlainText
+      text: entry.label
+      color: root.fg
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      font.bold: true
+      wrapMode: Text.NoWrap
+    }
+
+    Column {
+      spacing: Style.space(2)
+      width: Math.max(1, entry.width - entry.labelWidth - entry.spacing)
+
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: entry.desc1
+        color: Qt.darker(root.fg, 1.4)
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.NoWrap
+        elide: Text.ElideRight
+      }
+
+      Text {
+        width: parent.width
+        // Empty second line collapses out of the column entirely.
+        visible: entry.desc2 !== ""
+        textFormat: Text.PlainText
+        text: entry.desc2
+        color: Qt.darker(root.fg, 1.4)
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.NoWrap
+        elide: Text.ElideRight
+      }
     }
   }
 
