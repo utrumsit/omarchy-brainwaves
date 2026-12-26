@@ -46,7 +46,7 @@ BarWidget {
   readonly property color iconColor: root.sounding ? root.accent : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
 
   readonly property string tooltip: {
-    if (!root.ready) return "Brainwaves beats"
+    if (!root.ready) return "Brainwaves"
     if (root.playing)
       return root.presetName + " · " + root.effect + " · " + root.beatText
              + (root.noiseLive ? " · noise" : "")
