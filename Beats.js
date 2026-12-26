@@ -3,24 +3,30 @@
 // Pure logic for the binaural plugin. No Qt objects so it can be
 // unit-tested with plain node.
 
-// Carrier scrub band. Default/reset is 100 Hz; drag covers 60–200.
-var DEFAULT_CARRIER = 100
+// Carrier scrub band. Default/reset is 200 Hz; drag covers 60–500.
+var DEFAULT_CARRIER = 200
 var MIN_CARRIER = 60
-var MAX_CARRIER = 200
+var MAX_CARRIER = 500
 // Back-compat alias for older tests / call sites.
 var CARRIER_HZ = DEFAULT_CARRIER
 
 var DEFAULT_PRESET = "delta"
 var DEFAULT_NOISE = true
 var DEFAULT_VOLUME = 1
+var DEFAULT_MODE = "binaural"
 
+// Row-major for a 2-column x 4-row grid. kind: "tones" (binaural /
+// isochronic beats), "focus" (16 Hz AM pink noise) or "breathe"
+// (0.1 Hz ocean swell); the voices replace the tones.
 var PRESETS = [
-  { id: "delta", name: "Delta", effect: "Deep rest",      beat: 2 },
-  { id: "theta", name: "Theta", effect: "Wind down",       beat: 6 },
-  { id: "alpha", name: "Alpha", effect: "Creative work",   beat: 10 },
-  { id: "smr",   name: "SMR",   effect: "Calm focus",      beat: 14 },
-  { id: "beta",  name: "Beta",  effect: "Problem solving", beat: 20 },
-  { id: "gamma", name: "Gamma", effect: "Peak Focus",      beat: 40 }
+  { id: "delta", name: "Delta", effect: "Deep rest",      beat: 2,   kind: "tones" },
+  { id: "theta", name: "Theta", effect: "Wind down",       beat: 6,   kind: "tones" },
+  { id: "alpha", name: "Alpha", effect: "Creative work",   beat: 10,  kind: "tones" },
+  { id: "smr",   name: "SMR",   effect: "Calm focus",      beat: 14,  kind: "tones" },
+  { id: "beta",  name: "Beta",  effect: "Problem solving", beat: 20,  kind: "tones" },
+  { id: "gamma", name: "Gamma", effect: "Peak Focus",      beat: 40,  kind: "tones" },
+  { id: "focus",   name: "Focus",   effect: "Steady attention", beat: 16,  kind: "focus" },
+  { id: "breathe", name: "Breathe", effect: "Slow breathing",   beat: 0.1, kind: "breathe" }
 ]
 
 function findEntry(shellConfig, id) {
@@ -97,6 +103,20 @@ function presetById(id) {
   return null
 }
 
+// Tone mode: only binaural|isochronic are accepted; anything else
+// (missing, empty, typo) falls back to the default.
+function toneMode(value) {
+  var v = String(value === undefined || value === null ? "" : value).toLowerCase()
+  if (v === "binaural" || v === "isochronic") return v
+  return DEFAULT_MODE
+}
+
+// The generator voice a preset maps to ("tones", "focus", "breathe").
+function presetKind(preset) {
+  var kind = preset && preset.kind ? String(preset.kind) : "tones"
+  return (kind === "focus" || kind === "breathe") ? kind : "tones"
+}
+
 function defaultPreset() {
   return presetById(DEFAULT_PRESET) || PRESETS[0]
 }
@@ -134,6 +154,7 @@ function config(entry) {
     noiseVolume: clampVolume(e.noiseVolume, DEFAULT_VOLUME),
     rainVolume: clampVolume(e.rainVolume, DEFAULT_VOLUME),
     masterVolume: clampVolume(e.masterVolume, DEFAULT_VOLUME),
-    carrier: clampCarrier(e.carrier, DEFAULT_CARRIER)
+    carrier: clampCarrier(e.carrier, DEFAULT_CARRIER),
+    mode: toneMode(e.mode)
   }
 }

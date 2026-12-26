@@ -9,7 +9,7 @@ import "Beats.js" as Beats
 // Bar face of binaural beats. The engine lives in Service.qml
 // (one per shell); this widget is one per monitor and only renders + relays.
 //
-//   left click    popup with the six presets and bed controls
+//   left click    popup with the eight presets and bed controls
 //   right click   master mute / restore (tones + noise + rain)
 //   in popup      arrows move focus; Enter/Space activates; Esc closes
 BarWidget {
@@ -35,6 +35,7 @@ BarWidget {
   readonly property string presetName: ready ? beats.presetName : "Brainwaves"
   readonly property string effect: ready ? beats.effect : ""
   readonly property string beatText: ready ? beats.beatText : ""
+  readonly property string toneMode: ready ? beats.toneMode : "binaural"
   readonly property var presets: ready ? beats.presets : Beats.PRESETS
   readonly property string presetId: ready ? beats.presetId : Beats.DEFAULT_PRESET
   readonly property var leftPresets: Beats.column(presets, 0)
@@ -59,7 +60,7 @@ BarWidget {
   property bool popupOpen: false
 
   // Keyboard cursor. Header row (-1): carrier | volume | noise | rain.
-  // Preset rows 0–2: 2-column grid. Focus rings only while keyboardNavActive.
+  // Preset rows 0–3: 2-column grid. Focus rings only while keyboardNavActive.
   // Shift+Up/Down nudges the focused header control (Hz / %).
   property int cursorRow: 0
   property int cursorCol: 0
@@ -69,6 +70,7 @@ BarWidget {
 
   readonly property int headerCols: 4
   readonly property int presetCols: 2
+  readonly property int presetMaxRow: Math.max(0, Math.ceil(presets.length / presetCols) - 1)
   readonly property real volumeStep: 0.01
   readonly property real carrierStep: 1
   readonly property int headerIconH: Style.space(44)
@@ -181,7 +183,7 @@ BarWidget {
     row = row + dy
     col = col + dx
     if (row < 0) row = 0
-    if (row > 2) row = 2
+    if (row > presetMaxRow) row = presetMaxRow
     if (col < 0) col = 0
     if (col > 1) col = 1
     cursorRow = row
@@ -468,8 +470,9 @@ BarWidget {
           id: heroIcon
           anchors.left: parent.left
           anchors.top: parent.top
-          // Width follows the icon only — Hz text uses a fixed slot so
-          // 99→100 Hz cannot shove amplitude / beds sideways.
+          // Width follows the icon only — Hz text uses a fixed slot
+          // (sized for the widest label, 500 Hz) so carrier digits
+          // cannot shove amplitude / beds sideways.
           width: heroSine.width
           height: root.headerIconH + root.headerValueH
 
@@ -505,12 +508,12 @@ BarWidget {
               || (root.nudgeFlash && root.keyboardNavActive && root.cursorOnCarrier())
           }
 
-          // Metrics for the widest Hz label in-band (200 Hz).
+          // Metrics for the widest Hz label in-band (500 Hz).
           Text {
             id: carrierHzMetrics
             visible: false
             textFormat: Text.PlainText
-            text: "200 Hz"
+            text: "500 Hz"
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             font.bold: true
@@ -552,7 +555,7 @@ BarWidget {
               root.focusHeader("carrier")
               if (root.ready) root.beats.toggleTones()
             }
-            // Double-click or right-click → default carrier (100 Hz).
+            // Double-click or right-click → default carrier (200 Hz).
             onResetRequested: {
               root.focusHeader("carrier")
               if (root.ready) root.beats.setCarrier(Beats.DEFAULT_CARRIER)
@@ -611,11 +614,20 @@ BarWidget {
                 x: titleLine.hzPadX
                 y: titleLine.hzPadY
                 textFormat: Text.PlainText
-                text: root.beatText
+                // Isochronic mode gets a small marker; binaural shows just
+                // the rate. Focus/breathe presets show their rate as usual.
+                text: root.beatText + (root.toneMode === "isochronic" ? " · iso" : "")
                 color: Qt.darker(root.fg, 1.4)
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
                 font.bold: true
+              }
+
+              // Click the pill to toggle binaural/isochronic rendering.
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: if (root.ready) root.beats.toggleMode()
               }
             }
           }
@@ -623,7 +635,11 @@ BarWidget {
           Text {
             id: heroMeta
             textFormat: Text.PlainText
-            text: (root.playing ? root.effect : "Headphones").toUpperCase()
+            // Idle: binaural needs headphones; isochronic works on speakers.
+            text: (root.playing
+              ? root.effect
+              : (root.toneMode === "isochronic" ? "Speakers OK" : "Headphones")
+            ).toUpperCase()
             color: Qt.darker(root.fg, 1.4)
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption

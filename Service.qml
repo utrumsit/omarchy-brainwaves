@@ -27,6 +27,7 @@ Item {
   property real carrierHz: Beats.DEFAULT_CARRIER
 
   property string presetId: "alpha"
+  property string toneMode: "binaural"
   property bool noise: false
   property bool rain: false
   property bool playing: false
@@ -57,6 +58,15 @@ Item {
   readonly property string beatText: Beats.beatLabel(beatHz)
   readonly property string statusLabel: playing ? presetName : "Brainwaves"
   readonly property bool sounding: playing || noiseLive || rainLive
+  readonly property string presetVoice: Beats.presetKind(preset)
+
+  // The generator command that arms this preset: a voice preset sends its
+  // name, a tones preset sends the beat rate.
+  function presetCommand(p) {
+    var kind = Beats.presetKind(p)
+    if (kind === "focus" || kind === "breathe") return "PRESET " + kind
+    return "PRESET " + (p && p.beat !== undefined ? p.beat : 10)
+  }
 
   function persist() {
     var current = { id: pluginId }
@@ -69,6 +79,7 @@ Item {
     current.rainVolume = rainVolume
     current.masterVolume = masterVolume
     current.carrier = carrierHz
+    current.mode = toneMode
     if (shell && typeof shell.updateEntryInline === "function")
       shell.updateEntryInline(pluginId, current)
   }
@@ -91,6 +102,7 @@ Item {
     rainVolumeSnap = rainVolume > 0.001 ? rainVolume : 1
     masterVolume = config.masterVolume
     carrierHz = config.carrier
+    toneMode = config.mode
     // Do not warm-start the generator — no stream until something sounds.
   }
 
@@ -172,11 +184,11 @@ Item {
     schedulePersist()
     ensureGenerator()
     if (wasPlaying) {
-      tell("PRESET " + p.beat + "\n")
+      tell(presetCommand(p) + "\n")
       return
     }
     // Tones only — never touch rain/noise.
-    tell("PRESET " + p.beat + "\nTONES on\n")
+    tell(presetCommand(p) + "\nTONES on\n")
     tell("VOLUME " + toneGain() + "\n")
   }
 
@@ -222,7 +234,7 @@ Item {
       var p = Beats.resolvePreset(presetId)
       playing = true
       ensureGenerator()
-      tell("PRESET " + p.beat + "\nTONES on\n")
+      tell(presetCommand(p) + "\nTONES on\n")
       tell("VOLUME " + toneGain() + "\n")
     }
     applyNoiseLive(snapNoise)
@@ -358,6 +370,22 @@ Item {
     schedulePersist()
   }
 
+  // Tone rendering mode: binaural (L/R offset, headphones) or isochronic
+  // (pulsed carrier, speakers ok). Sent to the generator only while it is
+  // running; onStarted replays MODE whenever a generator starts.
+  function setMode(value) {
+    var v = String(value || "").toLowerCase()
+    if (v !== "binaural" && v !== "isochronic") return
+    if (v === toneMode) return
+    toneMode = v
+    schedulePersist()
+    tell("MODE " + toneMode + "\n")
+  }
+
+  function toggleMode() {
+    setMode(toneMode === "binaural" ? "isochronic" : "binaural")
+  }
+
   function toggleRain() {
     if (rainLive) {
       setRain(false)
@@ -376,6 +404,8 @@ Item {
       effect: effect,
       beat: beatHz,
       carrier: carrierHz,
+      mode: toneMode,
+      voice: presetVoice,
       noise: noiseLive,
       rain: rainLive,
       muted: muted,
@@ -406,11 +436,12 @@ Item {
       player.write("NOISEVOL " + root.noiseGain() + "\n")
       player.write("RAINVOL " + root.rainGain() + "\n")
       player.write("CARRIER " + root.carrierHz + "\n")
+      player.write("MODE " + root.toneMode + "\n")
       player.write("NOISE " + (root.noiseLive ? "on" : "off") + "\n")
       player.write("RAIN " + (root.rainLive ? "on" : "off") + "\n")
       if (root.playing) {
         var p = Beats.resolvePreset(root.presetId)
-        player.write("PRESET " + p.beat + "\n")
+        player.write(root.presetCommand(p) + "\n")
         player.write("TONES on\n")
       } else {
         player.write("TONES off\n")
@@ -456,6 +487,13 @@ Item {
     function carrier(value: string): string {
       if (value !== undefined && value !== null && String(value).length)
         root.setCarrier(value)
+      return root.statusJson()
+    }
+    // Tone mode: binaural|isochronic; empty/unknown toggles.
+    function mode(value: string): string {
+      var v = String(value || "").toLowerCase()
+      if (v === "binaural" || v === "isochronic") root.setMode(v)
+      else root.toggleMode()
       return root.statusJson()
     }
   }

@@ -304,6 +304,332 @@ class TestSteadyBed(unittest.TestCase):
 
 
 
+class TestCarrierDefault(unittest.TestCase):
+    def test_default_carrier_200(self):
+        self.assertEqual(B.DEFAULT_CARRIER, 200.0)
+
+
+class TestModeVoiceCommands(unittest.TestCase):
+    def test_mode_default_and_switch(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1)
+        self.assertEqual(eng.mode, "binaural")
+        self.assertEqual(eng.voice, "tones")
+        B.apply_command(eng, "MODE isochronic")
+        self.assertEqual(eng.mode, "isochronic")
+        # Case-insensitive.
+        B.apply_command(eng, "MODE binaural")
+        B.apply_command(eng, "MODE ISOCHRONIC")
+        self.assertEqual(eng.mode, "isochronic")
+
+    def test_mode_invalid_values_ignored(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1)
+        B.apply_command(eng, "MODE bogus")
+        self.assertEqual(eng.mode, "binaural")
+        B.apply_command(eng, "MODE")
+        self.assertEqual(eng.mode, "binaural")
+
+    def test_voice_commands(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1, tones=True)
+        B.apply_command(eng, "VOICE focus")
+        self.assertEqual(eng.voice, "focus")
+        B.apply_command(eng, "PRESET breathe")
+        self.assertEqual(eng.voice, "breathe")
+        B.apply_command(eng, "VOICE bogus")
+        self.assertEqual(eng.voice, "breathe")
+        # A numeric preset keeps its meaning and resets the voice to tones.
+        B.apply_command(eng, "PRESET 16")
+        self.assertAlmostEqual(eng.beat, 16.0, places=6)
+        self.assertEqual(eng.voice, "tones")
+
+    def test_mode_switch_while_audible_dips_through_zero(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1, tones=True)
+        eng.tone_gain = 1.0
+        B.apply_command(eng, "MODE isochronic")
+        # Audible tone: the switch is deferred until the dip completes,
+        # so the mode never changes mid-waveform (no click).
+        self.assertEqual(eng.mode, "binaural")
+        self.assertIsNotNone(eng._pending_switch)
+        eng.render(int(B.RATE * 0.1))  # 40 ms dip drains tone_gain to 0
+        eng.render(1)                   # next chunk boundary applies it
+        self.assertEqual(eng.mode, "isochronic")
+        self.assertIsNone(eng._pending_switch)
+
+    def test_preset_switch_while_audible_changes_without_click(self):
+        # A numeric preset while audible must dip (the right-ear frequency
+        # would otherwise tick), and a beat + voice change requested in the
+        # same window must both survive the dip.
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1, tones=True)
+        eng.tone_gain = 1.0
+        B.apply_command(eng, "PRESET focus")
+        B.apply_command(eng, "PRESET 20")
+        self.assertEqual(eng.voice, "tones")   # deferred, not applied yet
+        self.assertAlmostEqual(eng.beat, 10.0, places=6)
+        self.assertIsNotNone(eng._pending_switch)
+        eng.render(int(B.RATE * 0.1))
+        eng.render(1)
+        # Both chained changes applied at the silent boundary; the voice
+        # reset to tones wins because it was requested last.
+        self.assertEqual(eng.voice, "tones")
+        self.assertAlmostEqual(eng.beat, 20.0, places=6)
+        self.assertIsNone(eng._pending_switch)
+
+
+class _RenderMixin:
+    WINDOW = 240
+
+    def _render_lr(self, eng, seconds):
+        data = eng.render(int(B.RATE * seconds))
+        samples = array.array("h")
+        samples.frombytes(data)
+        if sys.byteorder == "big":
+            samples.byteswap()
+        return list(samples[0::2]), list(samples[1::2])
+
+    def _rms_windows(self, samples, window=None):
+        w = window or self.WINDOW
+        return [
+            math.sqrt(sum(s * s for s in samples[i:i + w]) / w)
+            for i in range(0, len(samples) - w + 1, w)
+        ]
+
+    def _component(self, series, hz, rate):
+        """Amplitude of `hz` in a series sampled at `rate` Hz."""
+        w = -2.0 * math.pi * hz / rate
+        mean = sum(series) / len(series)
+        re = im = 0.0
+        for i, v in enumerate(series):
+            re += (v - mean) * math.cos(w * i)
+            im += (v - mean) * math.sin(w * i)
+        return 2.0 * math.hypot(re, im) / len(series)
+
+
+class TestIsochronic(_RenderMixin, unittest.TestCase):
+    def test_channels_identical_and_pulsed(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=7, tones=True)
+        B.apply_command(eng, "MODE isochronic")
+        eng.tone_gain = 1.0
+        eng.volume_gain = 1.0
+        left, right = self._render_lr(eng, 2.0)
+        # Same carrier, same pulse envelope in both ears.
+        self.assertEqual(left, right)
+        rms = self._rms_windows(left)
+        mx = max(rms)
+        self.assertGreater(mx, 0)
+        # Pulse gaps: some windows near silent, some near max.
+        self.assertTrue(any(v < 0.05 * mx for v in rms))
+        self.assertTrue(any(v > 0.9 * mx for v in rms))
+        # ~20 envelope peaks (10 Hz beats over 2 s): contiguous runs of
+        # windows above half maximum, separated by silent gaps.
+        groups = 0
+        above = False
+        for v in rms:
+            if v > 0.5 * mx:
+                if not above:
+                    groups += 1
+                    above = True
+            else:
+                above = False
+        self.assertTrue(18 <= groups <= 22, f"pulse groups: {groups}")
+
+    def test_no_clicks_after_fade_in(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=7, tones=True)
+        B.apply_command(eng, "MODE isochronic")
+        left, _ = self._render_lr(eng, 3.0)
+        # Skip the 40 ms tone fade-in plus margin; the pulse envelope is 0
+        # at each cycle boundary, so no sample-to-sample jump may exceed
+        # what a 200 Hz sine already produces.
+        seg = left[int(B.RATE * 0.1):]
+        peak = max(abs(s) for s in seg)
+        self.assertGreater(peak, 1000)
+        max_jump = max(abs(b - a) for a, b in zip(seg, seg[1:]))
+        self.assertLess(max_jump, 0.15 * peak)
+
+
+class TestBinauralStereo(_RenderMixin, unittest.TestCase):
+    def test_beat_10_still_has_lr_offset(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=7, tones=True)
+        eng.tone_gain = 1.0
+        eng.volume_gain = 1.0
+        left, right = self._render_lr(eng, 1.0)
+        diff = sum(1 for a, b in zip(left, right) if a != b)
+        self.assertGreater(diff, len(left) // 2)
+
+
+class TestGamma(_RenderMixin, unittest.TestCase):
+    WINDOW = 100  # 480 windows/s at 48 kHz
+
+    def test_gamma_40_am_in_both_ears(self):
+        eng = B.Engine(200.0, 40.0, noise=False, seed=7, tones=True)
+        B.apply_command(eng, "PRESET 40")
+        self.assertEqual(eng.mode, "binaural")
+        self.assertAlmostEqual(eng.beat, 40.0, places=6)
+        eng.tone_gain = 1.0
+        eng.volume_gain = 1.0
+        left, right = self._render_lr(eng, 4.0)
+        # Binaural beats stop fusing above ~30 Hz: both ears get the same
+        # carrier with full-depth sinusoidal AM at the beat rate.
+        self.assertEqual(left, right)
+        rms = self._rms_windows(left[int(B.RATE * 0.25):])
+        rate = B.RATE / self.WINDOW
+        g40 = self._component(rms, 40.0, rate)
+        g10 = self._component(rms, 10.0, rate)
+        mean = sum(rms) / len(rms)
+        self.assertGreater(g40, 0.3 * mean)
+        self.assertGreater(g40, 10.0 * max(g10, 1e-9))
+        # Full-depth AM: the envelope dips near zero each cycle.
+        self.assertLess(min(rms), 0.15 * max(rms))
+
+
+class TestFocusVoice(_RenderMixin, unittest.TestCase):
+    WINDOW = 100
+
+    def test_focus_16hz_modulation(self):
+        eng = B.Engine(200.0, 16.0, noise=False, seed=7, tones=True)
+        B.apply_command(eng, "PRESET focus")
+        self.assertEqual(eng.voice, "focus")
+        eng.tone_gain = 1.0
+        eng.volume_gain = 1.0
+        left, right = self._render_lr(eng, 8.0)
+        # The voice is the same signal in both ears.
+        self.assertEqual(left, right)
+        rms = self._rms_windows(left[int(B.RATE * 0.25):])
+        rate = B.RATE / self.WINDOW
+        g16 = self._component(rms, 16.0, rate)
+        g8 = self._component(rms, 8.0, rate)
+        g32 = self._component(rms, 32.0, rate)
+        self.assertGreater(g16, 3.0 * g8)
+        self.assertGreater(g16, 3.0 * g32)
+
+    def test_focus_level_matches_brown_bed(self):
+        # Within ~3 dB of the brown bed at the same volume setting.
+        eng_f = B.Engine(200.0, 16.0, noise=False, seed=7, tones=True)
+        B.apply_command(eng_f, "PRESET focus")
+        eng_f.tone_gain = 1.0
+        eng_f.volume_gain = 1.0
+        left, _ = self._render_lr(eng_f, 10.0)
+        rf = math.sqrt(sum(s * s for s in left) / len(left))
+        eng_n = B.Engine(200.0, 10.0, noise=True, seed=7, tones=False)
+        bed, _ = self._render_lr(eng_n, 10.0)
+        rn = math.sqrt(sum(s * s for s in bed) / len(bed))
+        ratio = rf / rn
+        self.assertGreater(ratio, 1.0 / 1.41)
+        self.assertLess(ratio, 1.41)
+
+    def test_focus_does_not_modulate_rain(self):
+        # Deterministic synthetic rain: rain never consumes the RNG, while
+        # the focus voice does. Rendering (focus + rain) and (focus only)
+        # from identical initial state and subtracting isolates the rain
+        # bed — if the voice touched the bed, the residual would pulse.
+        frames = int(B.RATE * 2.0)
+        pcm = bytearray()
+        for i in range(frames):
+            v = int(8000 * math.sin(2.0 * math.pi * 300.0 * i / B.RATE))
+            pcm += struct.pack("<hh", v, v)
+        rain_pcm = bytes(pcm)
+        warm = int(B.RATE * 0.5)
+
+        eng_mix = B.Engine(200.0, 16.0, noise=False, seed=7, tones=True,
+                           rain=True, rain_pcm=rain_pcm)
+        B.apply_command(eng_mix, "PRESET focus")
+        eng_mix.render(warm)
+        mix, _ = self._render_lr(eng_mix, 4.0)
+
+        eng_only = B.Engine(200.0, 16.0, noise=False, seed=7, tones=True)
+        B.apply_command(eng_only, "PRESET focus")
+        eng_only.render(warm)
+        only, _ = self._render_lr(eng_only, 4.0)
+
+        bed = [m - o for m, o in zip(mix, only)]
+        w = int(B.RATE * 0.25)
+        rms = self._rms_windows(bed, w)
+        self.assertLess(max(rms) / min(rms), 1.10)
+        mean = sum(rms) / len(rms)
+        self.assertLess(self._component(rms, 16.0, B.RATE / w), 0.05 * mean)
+
+
+class TestBreatheVoice(_RenderMixin, unittest.TestCase):
+    WINDOW = B.RATE // 4  # 0.25 s windows
+
+    def _smoothed(self, ser, half=2):
+        return [
+            sum(ser[max(0, i - half):i + half + 1]) / len(ser[max(0, i - half):i + half + 1])
+            for i in range(len(ser))
+        ]
+
+    def test_breathe_envelope_period_shape_and_level(self):
+        eng = B.Engine(200.0, 0.1, noise=False, seed=7, tones=True)
+        B.apply_command(eng, "PRESET breathe")
+        self.assertEqual(eng.voice, "breathe")
+        eng.tone_gain = 1.0
+        eng.volume_gain = 1.0
+        left, _ = self._render_lr(eng, 20.0)
+        ser = self._rms_windows(left)
+        self.assertEqual(len(ser), 80)  # 20 s of 0.25 s windows
+
+        # Period: autocorrelation peak near 10 s.
+        n = len(ser)
+        mean = sum(ser) / n
+        x = [v - mean for v in ser]
+        best_lag, best_val = None, -2.0
+        for lag in range(24, 57):  # 6–14 s at 4 windows/s
+            num = sum(x[i] * x[i + lag] for i in range(n - lag))
+            den = math.sqrt(sum(v * v for v in x[:n - lag])
+                            * sum(v * v for v in x[lag:])) or 1.0
+            if num / den > best_val:
+                best_val, best_lag = num / den, lag
+        period = best_lag * 0.25
+        self.assertGreater(best_val, 0.5)
+        self.assertAlmostEqual(period, 10.0, delta=0.75)
+
+        # Envelope peaks ~10 s apart (10 s cycle: peaks at 4 s and 14 s).
+        sm = self._smoothed(ser)
+        mx = max(sm)
+        groups, cur = [], []
+        for i, v in enumerate(sm):
+            if v > 0.7 * mx:
+                cur.append(i)
+            elif cur:
+                groups.append(cur)
+                cur = []
+        if cur:
+            groups.append(cur)
+        self.assertGreaterEqual(len(groups), 2)
+        centers = [sum(g) / len(g) for g in groups]
+        for a, b in zip(centers, centers[1:]):
+            self.assertAlmostEqual((b - a) * 0.25, 10.0, delta=0.75)
+
+        # Rise: from the floor trough into the first peak (~4 s).
+        c0 = centers[0]
+        hi = int(c0 - 6)
+        trough0 = min(range(0, hi), key=lambda k: sm[k])
+        rise = (c0 - trough0) * 0.25
+        self.assertAlmostEqual(rise, 4.0, delta=0.75)
+
+        # Fall: from each peak to the next trough (~6 s).
+        for c in centers:
+            lo = int(c + 8)
+            hi = min(len(sm) - 1, int(c + 30))
+            if hi <= lo:
+                continue
+            trough = lo + min(range(hi - lo + 1), key=lambda k: sm[lo + k])
+            fall = (trough - c) * 0.25
+            self.assertAlmostEqual(fall, 6.0, delta=0.75)
+
+        # Level within ~3 dB of the brown bed at the same volume setting.
+        eng_b = B.Engine(200.0, 0.1, noise=False, seed=7, tones=True)
+        B.apply_command(eng_b, "PRESET breathe")
+        eng_b.tone_gain = 1.0
+        eng_b.volume_gain = 1.0
+        lb, _ = self._render_lr(eng_b, 10.0)
+        rb = math.sqrt(sum(s * s for s in lb) / len(lb))
+        eng_n = B.Engine(200.0, 10.0, noise=True, seed=7, tones=False)
+        bed, _ = self._render_lr(eng_n, 10.0)
+        rn = math.sqrt(sum(s * s for s in bed) / len(bed))
+        ratio = rb / rn
+        self.assertGreater(ratio, 1.0 / 1.41)
+        self.assertLess(ratio, 1.41)
+
+
 if __name__ == "__main__":
     os.chdir(ROOT)
     unittest.main()

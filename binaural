@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Stream stereo binaural beats (+ optional brown noise + rain bed) to PipeWire.
 
-Left ear is the carrier, right ear is carrier + beat. Headphones required.
-The noise/rain beds stay completely steady whether or not tones play.
+Binaural mode: left ear is the carrier, right ear is carrier + beat
+(headphones). Beats above ~30 Hz stop fusing, so they render as full-depth
+AM in both ears instead. Isochronic mode pulses one carrier identically in
+both ears — works on speakers too. The noise/rain beds stay completely
+steady whether or not tones play.
 One pw-play stream (application.name=Brainwaves). Rain is mixed in-process from
 a decoded Moodist light-rain PCM loop — no mpv, no MPRIS.
 
@@ -11,9 +14,11 @@ Stdin commands (live mode):
     NOISE on|off
     RAIN on|off
     TONES on|off
-    PRESET <beat-hz>
+    PRESET <beat-hz|focus|breathe>
+    MODE binaural|isochronic
+    VOICE tones|focus|breathe
     CARRIER <hz>            # left = carrier, right = carrier + beat
-    VOLUME <0-1 or 0-100>   # binaural tones only
+    VOLUME <0-1 or 0-100>   # tones/voices only
     NOISEVOL <0-1 or 0-100>
     RAINVOL <0-1 or 0-100>
     STOP
@@ -49,12 +54,27 @@ LOOKAHEAD_SEC = 0.02
 PIPE_BYTES = 4096
 F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)
 
-# Carrier band is 60–200 Hz; default/reset is 100.
-DEFAULT_CARRIER = 100.0
+# Carrier band is 60–500 Hz; default/reset is 200.
+DEFAULT_CARRIER = 200.0
 
 # Tone level is constant whether a bed is on or not — the bed sits
 # underneath, it does not duck the beat.
 TONE_AMP = 0.20
+# Focus voice: pink noise amplitude-modulated at 16 Hz, 35% depth
+# (env = 0.65 + 0.175*(1+sin)). The Kellet economy pink filter outputs
+# ~1.73 RMS on uniform white input; 0.047 puts the modulated voice within
+# ~0 dB of the brown bed at the same volume setting.
+FOCUS_RATE = 16.0
+FOCUS_DEPTH = 0.35
+FOCUS_AMP = 0.047
+# Breathe voice: 6 breaths/min (0.1 Hz, 10 s cycle) brown-noise ocean
+# swell — raised-cosine rise over 4 s from a 0.25 floor to 1.0, fall over
+# 6 s back to 0.25. 0.44 puts it within ~0 dB of the brown bed at the same
+# volume setting.
+BREATHE_HZ = 0.1
+BREATHE_RISE = 0.4  # fraction of the cycle spent rising (4 s of 10 s)
+BREATHE_FLOOR = 0.25
+BREATHE_AMP = 0.44
 # Original bed 0.24, then −4 dB, then ×(80/42) to match rainVolumeMax 42→80.
 NOISE_AMP = 0.25 * (10 ** (-4.0 / 20.0)) * (80 / 42)
 # Prior rain used mpv --volume up to rainVolumeMax=80 with cubic softvol
@@ -95,6 +115,25 @@ class Brown:
     def tick(self, white: float) -> float:
         self.y = (self.y + white) * 0.996
         return self.y * 0.035
+
+
+class Pink:
+    """Paul Kellet's economy 3-pole pink filter — a weighted sum of
+    first-order low-passes, ±0.5 dB from ~10 Hz to Nyquist. Used by the
+    Focus voice; output RMS ≈ 1.73 on uniform white input."""
+
+    __slots__ = ("b0", "b1", "b2")
+
+    def __init__(self) -> None:
+        self.b0 = 0.0
+        self.b1 = 0.0
+        self.b2 = 0.0
+
+    def tick(self, white: float) -> float:
+        self.b0 = 0.99765 * self.b0 + white * 0.0990460
+        self.b1 = 0.96300 * self.b1 + white * 0.2965164
+        self.b2 = 0.57000 * self.b2 + white * 1.0526913
+        return self.b0 + self.b1 + self.b2 + white * 0.1848
 
 
 class RainLoop:
@@ -404,13 +443,24 @@ class Engine:
         self.phase_l = 0.0
         self.phase_r = 0.0
         self.phase_beat = 0.0
+        self.phase_focus = 0.0
+        self.phase_breathe = 0.0
+        self.mode = "binaural"
+        self.voice = "tones"
         self.brown_l = Brown()
         self.brown_r = Brown()
+        # Own generators for the focus/breathe voices — never shared with,
+        # and never amplitude-modulating, the noise/rain beds.
+        self.pink = Pink()
+        self.brown_v = Brown()
         self.rain_loop = RainLoop(rain_pcm or b"")
         self.frame = 0
         self.stopping = False
         self.fade_out_from: int | None = None
         self._silent_frames = 0
+        # Thunk applied at the next chunk boundary once the tone path has
+        # faded to zero — click-free mode/voice/beat switches.
+        self._pending_switch = None
         self._set_increments()
 
     def _set_increments(self) -> None:
@@ -419,11 +469,34 @@ class Engine:
         self.inc_l = TWO_PI * left / RATE
         self.inc_r = TWO_PI * right / RATE
         self.inc_beat = TWO_PI * max(0.0, self.beat) / RATE
+        self.inc_focus = TWO_PI * FOCUS_RATE / RATE
+        self.inc_breathe = BREATHE_HZ / RATE
 
-    def set_beat(self, beat: float) -> None:
+    def set_beat(self, beat: float) -> bool:
+        """Beat rate, click-free: an audible tone path dips through zero
+        first (a preset switch changes the right-ear frequency, which would
+        otherwise tick)."""
         if not math.isfinite(beat) or beat <= 0:
-            return
+            return False
+        self._request_switch(lambda: self._apply_beat(beat))
+        return True
+
+    def set_preset(self, beat: float) -> bool:
+        """Numeric preset: set the beat and reset the voice to tones as a
+        single click-free change (atomic — a voice reset requested after a
+        deferred voice switch must not be skipped by stale state)."""
+        if not math.isfinite(beat) or beat <= 0:
+            return False
+        self._request_switch(lambda: self._apply_preset(beat))
+        return True
+
+    def _apply_beat(self, beat: float) -> None:
         self.beat = float(beat)
+        self._set_increments()
+
+    def _apply_preset(self, beat: float) -> None:
+        self.beat = float(beat)
+        self.voice = "tones"
         self._set_increments()
 
     def set_carrier(self, carrier: float) -> None:
@@ -441,6 +514,46 @@ class Engine:
 
     def set_tones(self, on: bool) -> None:
         self.tones_wanted = 1.0 if on else 0.0
+
+    def set_mode(self, mode: str) -> bool:
+        """Tone mode: "binaural" (L/R offset) or "isochronic" (pulsed
+        carrier, identical in both ears). Unknown values are ignored.
+        Switching is click-free: an audible tone path dips through zero
+        first, then the new mode fades back in."""
+        m = str(mode).strip().lower()
+        if m not in ("binaural", "isochronic"):
+            return False
+        if m != self.mode:
+            self._request_switch(lambda: setattr(self, "mode", m))
+        return True
+
+    def set_voice(self, voice: str) -> bool:
+        """Tone voice: "tones" (binaural/isochronic), "focus" (16 Hz AM pink
+        noise) or "breathe" (0.1 Hz ocean swell). A focus/breathe voice
+        replaces the tones. Unknown values are ignored; switching is
+        click-free like set_mode."""
+        v = str(voice).strip().lower()
+        if v not in ("tones", "focus", "breathe"):
+            return False
+        if v != self.voice:
+            self._request_switch(lambda: setattr(self, "voice", v))
+        return True
+
+    def _request_switch(self, change) -> None:
+        # Click-free switch: when the tone path is (or is about to become)
+        # audible, hold it at zero with the existing ~40 ms fade, apply the
+        # change(s) at a chunk boundary while silent, then fade back in.
+        # ~80 ms total, heard as a brief dip rather than a click. Several
+        # changes requested before the dip completes are chained so none is
+        # lost.
+        if self.tone_gain <= 0.0001:
+            change()
+            return
+        if self._pending_switch is None:
+            self._pending_switch = change
+        else:
+            prev = self._pending_switch
+            self._pending_switch = lambda: (prev(), change())
 
     def set_volume(self, value: float) -> None:
         self.volume_wanted = self._clamp_level(value)
@@ -491,11 +604,38 @@ class Engine:
         buf = array.array("h")
         append = buf.append
         sin = math.sin
+        cos = math.cos
+        pi = math.pi
+        inv_two_pi = 1.0 / TWO_PI
+        iso_k = 1.0 / 0.15  # pulse rise/fall covers 15% of the beat cycle
         rng = self.rng.uniform
         brown_l = self.brown_l.tick
         brown_r = self.brown_r.tick
+        pink_tick = self.pink.tick
+        brown_v = self.brown_v.tick
         rain_tick = self.rain_loop.tick
         fade_out_frames = max(1, int(TONE_FADE_OUT_SEC * RATE))
+        voice = self.voice
+        # Binaural beats stop fusing above ~30 Hz — an L/R offset that fast
+        # is heard as two tones, not one beat. So in binaural mode a beat
+        # above 30 Hz renders as full-depth sinusoidal AM of one carrier in
+        # both ears instead. Isochronic mode pulses a single carrier that is
+        # already in both ears, so it works at any beat rate and on speakers.
+        gamma_am = voice == "tones" and self.mode == "binaural" and self.beat > 30.0
+        iso = voice == "tones" and self.mode == "isochronic"
+        focus_voice = voice == "focus"
+        breathe_voice = voice == "breathe"
+        # A pending mode/voice/beat switch applies at a chunk boundary,
+        # once the tone path has faded to zero — never mid-chunk, where the
+        # new mode would start at a non-zero gain.
+        if self._pending_switch is not None and self.tone_gain <= 0.0:
+            self._pending_switch()
+            self._pending_switch = None
+            voice = self.voice
+            gamma_am = voice == "tones" and self.mode == "binaural" and self.beat > 30.0
+            iso = voice == "tones" and self.mode == "isochronic"
+            focus_voice = voice == "focus"
+            breathe_voice = voice == "breathe"
 
         for _ in range(frames):
             if self.noise_gain < self.noise_wanted:
@@ -506,10 +646,13 @@ class Engine:
                 self.rain_gain = min(self.rain_wanted, self.rain_gain + noise_step)
             elif self.rain_gain > self.rain_wanted:
                 self.rain_gain = max(self.rain_wanted, self.rain_gain - noise_step)
-            if self.tone_gain < self.tones_wanted:
-                self.tone_gain = min(self.tones_wanted, self.tone_gain + tone_up)
-            elif self.tone_gain > self.tones_wanted:
-                self.tone_gain = max(self.tones_wanted, self.tone_gain - tone_down)
+            # A pending switch holds the tone path at zero until the dip
+            # completes, then the new mode/voice fades back in.
+            tone_target = 0.0 if self._pending_switch is not None else self.tones_wanted
+            if self.tone_gain < tone_target:
+                self.tone_gain = min(tone_target, self.tone_gain + tone_up)
+            elif self.tone_gain > tone_target:
+                self.tone_gain = max(tone_target, self.tone_gain - tone_down)
             if self.volume_gain < self.volume_wanted:
                 self.volume_gain = min(self.volume_wanted, self.volume_gain + vol_step)
             elif self.volume_gain > self.volume_wanted:
@@ -535,9 +678,62 @@ class Engine:
                     self.frame += remaining
                     return buf.tobytes()
 
-            # VOLUME is binaural tones only; noise/rain have their own *VOL.
-            left = sin(self.phase_l) * TONE_AMP * self.tone_gain * self.volume_gain
-            right = sin(self.phase_r) * TONE_AMP * self.tone_gain * self.volume_gain
+            # VOLUME is tones/voices only; noise/rain have their own *VOL.
+            # `venv` is the voice/mode envelope; `env` above stays the
+            # fade-out envelope applied to the whole mix at the end.
+            left = 0.0
+            right = 0.0
+            if focus_voice:
+                # Focus voice: pink noise, 35%-depth AM at 16 Hz, same
+                # signal in both ears. Scaled by tone_gain/volume_gain so
+                # VOLUME controls it and TONES off stops it. Never touches
+                # the noise/rain beds.
+                venv = 1.0 - FOCUS_DEPTH + FOCUS_DEPTH * 0.5 * (
+                    1.0 + sin(self.phase_focus))
+                s = pink_tick(rng()) * FOCUS_AMP * venv * self.tone_gain * self.volume_gain
+                left += s
+                right += s
+            elif breathe_voice:
+                # Breathe voice: brown-noise ocean swell. Raised-cosine rise
+                # over 4 s from a 0.25 floor to 1.0, fall over 6 s back to
+                # 0.25; continuous across the 10 s cycle boundary. Never
+                # touches the noise/rain beds.
+                u = self.phase_breathe
+                if u < BREATHE_RISE:
+                    venv = BREATHE_FLOOR + (1.0 - BREATHE_FLOOR) * (
+                        0.5 - 0.5 * cos(pi * (u / BREATHE_RISE)))
+                else:
+                    venv = BREATHE_FLOOR + (1.0 - BREATHE_FLOOR) * (
+                        0.5 + 0.5 * cos(pi * ((u - BREATHE_RISE) / (1.0 - BREATHE_RISE))))
+                s = brown_v(rng()) * BREATHE_AMP * venv * self.tone_gain * self.volume_gain
+                left += s
+                right += s
+            elif iso:
+                # Isochronic: one carrier in both ears, gated by a smooth
+                # raised-cosine pulse at the beat rate. The envelope is 0 at
+                # the cycle boundary, so pulsing never clicks.
+                u = (self.phase_beat * inv_two_pi) % 1.0
+                if u < 0.15:
+                    venv = 0.5 - 0.5 * cos(pi * (u * iso_k))
+                elif u < 0.50:
+                    venv = 1.0
+                elif u < 0.65:
+                    venv = 0.5 - 0.5 * cos(pi * (1.0 - (u - 0.50) * iso_k))
+                else:
+                    venv = 0.0
+                s = sin(self.phase_l) * TONE_AMP * self.tone_gain * self.volume_gain * venv
+                left += s
+                right += s
+            elif gamma_am:
+                # Binaural fusion fails above ~30 Hz: no L/R offset — AM the
+                # carrier at the beat rate, full depth, in both ears.
+                venv = 0.5 * (1.0 + sin(self.phase_beat))
+                s = sin(self.phase_l) * TONE_AMP * self.tone_gain * self.volume_gain * venv
+                left += s
+                right += s
+            else:
+                left = sin(self.phase_l) * TONE_AMP * self.tone_gain * self.volume_gain
+                right = sin(self.phase_r) * TONE_AMP * self.tone_gain * self.volume_gain
 
             if self.noise_gain > 0.0001:
                 gain = NOISE_AMP * self.noise_gain * self.noise_vol_gain
@@ -558,12 +754,18 @@ class Engine:
             self.phase_l += self.inc_l
             self.phase_r += self.inc_r
             self.phase_beat += self.inc_beat
+            self.phase_focus += self.inc_focus
+            self.phase_breathe += self.inc_breathe
             if self.phase_l > TWO_PI * 16:
                 self.phase_l %= TWO_PI
             if self.phase_r > TWO_PI * 16:
                 self.phase_r %= TWO_PI
             if self.phase_beat > TWO_PI * 16:
                 self.phase_beat %= TWO_PI
+            if self.phase_focus > TWO_PI * 16:
+                self.phase_focus %= TWO_PI
+            if self.phase_breathe >= 1.0:
+                self.phase_breathe -= 1.0
             self.frame += 1
 
         return buf.tobytes()
@@ -593,10 +795,24 @@ def apply_command(engine: Engine, line: str) -> None:
         engine.set_tones(parts[1].lower() not in ("0", "off", "false", "no"))
         return
     if op == "PRESET" and len(parts) >= 2:
+        name = parts[1].strip().lower()
+        if name in ("focus", "breathe"):
+            engine.set_voice(name)
+            return
         try:
-            engine.set_beat(float(parts[1]))
+            beat = float(parts[1])
         except ValueError:
             return
+        # A numeric preset always means the plain tones voice, applied
+        # atomically with the beat so a deferred voice switch cannot make
+        # the reset skip.
+        engine.set_preset(beat)
+        return
+    if op == "MODE" and len(parts) >= 2:
+        engine.set_mode(parts[1])
+        return
+    if op == "VOICE" and len(parts) >= 2:
+        engine.set_voice(parts[1])
         return
     if op == "CARRIER" and len(parts) >= 2:
         try:

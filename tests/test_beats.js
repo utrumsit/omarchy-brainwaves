@@ -23,26 +23,50 @@ function ok(name, cond) {
   else { fail++; console.log("FAIL " + name); }
 }
 
-ok("six presets", B.PRESETS.length === 6);
+ok("eight presets", B.PRESETS.length === 8);
 ok("alpha is the example", (() => {
   const p = B.presetById("alpha");
   return p && p.name === "Alpha" && p.effect === "Creative work" && p.beat === 10;
 })());
-ok("gateway-range carrier", B.DEFAULT_CARRIER >= 60 && B.DEFAULT_CARRIER <= 200);
-ok("default carrier 100", B.DEFAULT_CARRIER === 100);
-ok("carrier band 60-200", B.MIN_CARRIER === 60 && B.MAX_CARRIER === 200);
+ok("focus preset", (() => {
+  const p = B.presetById("focus");
+  return p && p.name === "Focus" && p.effect === "Steady attention"
+    && p.beat === 16 && p.kind === "focus";
+})());
+ok("breathe preset", (() => {
+  const p = B.presetById("breathe");
+  return p && p.name === "Breathe" && p.effect === "Slow breathing"
+    && p.beat === 0.1 && p.kind === "breathe";
+})());
+ok("six tone presets marked tones", (() => {
+  const tones = ["delta", "theta", "alpha", "smr", "beta", "gamma"];
+  return tones.every((id) => {
+    const p = B.presetById(id);
+    return p && (p.kind === "tones" || p.kind === undefined);
+  }) && B.PRESETS.filter((p) => p.kind === "tones").length === 6;
+})());
+ok("gateway-range carrier", B.DEFAULT_CARRIER >= 60 && B.DEFAULT_CARRIER <= 500);
+ok("default carrier 200", B.DEFAULT_CARRIER === 200);
+ok("carrier band 60-500", B.MIN_CARRIER === 60 && B.MAX_CARRIER === 500);
 ok("clampCarrier floors", B.clampCarrier(50) === 60);
-ok("clampCarrier ceilings", B.clampCarrier(250) === 200);
-ok("clampCarrier default", B.clampCarrier(null) === 100);
-ok("config carrier default", B.config(null).carrier === 100);
+ok("clampCarrier ceilings", B.clampCarrier(600) === 500);
+ok("clampCarrier default", B.clampCarrier(null) === 200);
+ok("config carrier default", B.config(null).carrier === 200);
 ok("config carrier from entry", B.config({ carrier: 150 }).carrier === 150);
-ok("config carrier clamped", B.config({ carrier: 999 }).carrier === 200);
-ok("levelFromCarrier ends", B.levelFromCarrier(60) === 0 && B.levelFromCarrier(200) === 1);
-ok("carrierFromLevel mid", Math.abs(B.carrierFromLevel(0.5) - 130) < 1e-9);
+ok("config carrier clamped", B.config({ carrier: 999 }).carrier === 500);
+ok("levelFromCarrier ends", B.levelFromCarrier(60) === 0 && B.levelFromCarrier(500) === 1);
+ok("carrierFromLevel mid", Math.abs(B.carrierFromLevel(0.5) - 280) < 1e-9);
 ok("default preset is delta", B.defaultPreset().id === "delta");
 ok("unknown preset falls back", B.resolvePreset("nope").id === "delta");
 ok("beat label integer", B.beatLabel(10) === "10 Hz");
 ok("beat label schumann", B.beatLabel(7.83) === "7.83 Hz");
+ok("beat label breathe 0.1", B.beatLabel(0.1) === "0.1 Hz");
+ok("beat label focus 16", B.beatLabel(16) === "16 Hz");
+ok("mode defaults binaural", B.config(null).mode === "binaural");
+ok("mode parses isochronic", B.config({ mode: "isochronic" }).mode === "isochronic");
+ok("mode case-insensitive", B.config({ mode: "ISOCHRONIC" }).mode === "isochronic");
+ok("mode unknown falls back", B.config({ mode: "bogus" }).mode === "binaural");
+ok("mode missing falls back", B.config({}).mode === "binaural");
 ok("noise defaults on", B.config(null).noise === true);
 ok("rain defaults off", B.config(null).rain === false);
 ok("volume defaults full", B.config(null).volume === 1);
@@ -60,22 +84,23 @@ ok("findEntry in bar layout", (() => {
   const e = B.findEntry(cfg, "utrumsit.brainwaves");
   return e && e.preset === "beta" && e.noise === false;
 })());
-ok("beats are unique and ordered", (() => {
+ok("beats are unique, first six ordered", (() => {
   const beats = B.PRESETS.map((p) => p.beat);
-  for (let i = 1; i < beats.length; i++) if (!(beats[i] > beats[i - 1])) return false;
-  return new Set(beats).size === 6;
+  for (let i = 1; i < 6; i++) if (!(beats[i] > beats[i - 1])) return false;
+  return new Set(beats).size === 8;
 })());
 ok("every preset has a short effect", B.PRESETS.every((p) => p.effect.split(" ").length <= 2));
 ok("beta is 20 Hz", B.presetById("beta").beat === 20);
 ok("dropped focus10 and schumann", !B.presetById("focus10") && !B.presetById("schumann"));
 ok("left column row-major", (() => {
   const ids = B.column(null, 0).map((p) => p.id);
-  return ids.join(",") === "delta,alpha,beta";
+  return ids.join(",") === "delta,alpha,beta,focus";
 })());
 ok("right column row-major", (() => {
   const ids = B.column(null, 1).map((p) => p.id);
-  return ids.join(",") === "theta,smr,gamma";
+  return ids.join(",") === "theta,smr,gamma,breathe";
 })());
+ok("columns split eight evenly", B.column(null, 0).length === 4 && B.column(null, 1).length === 4);
 
 console.log(pass + " passed, " + fail + " failed");
 process.exit(fail ? 1 : 0);
