@@ -85,8 +85,8 @@ An optional sleep timer, off by default, is set over IPC:
 The whole mix fades smoothly to silence over the final 30 seconds (or over the
 whole duration if the timer is shorter), then the generator stops and is not
 restarted. `timer off` cancels it; if a fade had already begun, the level
-comes back smoothly. A new timer replaces the old one. The timer is not saved
-between sessions.
+comes back smoothly. A new timer replaces the old one; values above 24 hours
+are clamped to 24 hours. The timer is not saved between sessions.
 
 ## The popup
 

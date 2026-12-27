@@ -60,9 +60,17 @@ function findEntry(shellConfig, id) {
   return null
 }
 
+// Config strings arrive from the shell in mixed case / with stray
+// whitespace. Recognized spellings are trimmed and lowercased; anything
+// else keeps the previous behavior (unrecognized strings are true).
 function bool(value, fallback) {
   if (value === undefined || value === null) return fallback
-  if (typeof value === "string") return value !== "false" && value !== "0" && value !== "off"
+  if (typeof value === "string") {
+    var s = value.trim().toLowerCase()
+    if (s === "false" || s === "0" || s === "off" || s === "no") return false
+    if (s === "true" || s === "1" || s === "on" || s === "yes") return true
+    return true
+  }
   return !!value
 }
 

@@ -48,6 +48,9 @@ Item {
   // Fade-out timer in minutes (0 = off). Session-only: never persisted, so
   // a stale timer cannot fire after a restart.
   property real timerMinutes: 0
+  // Hard cap on the fade-out timer: 24 h, matching the generator's
+  // MAX_TIMER_MINUTES. A finite value above it is clamped, never armed.
+  readonly property int maxTimerMinutes: 1440
   // True while a TIMER is armed and the UI has not STOPped since; the
   // generator exits with code 3 when the timer expires (see onExited).
   property bool timerArmed: false
@@ -495,9 +498,11 @@ Item {
     tell("MASKFREQ " + maskFreq + "\n")
   }
 
-  // Fade-out timer: minutes (fractional ok) or "off"/0 to cancel. The
-  // generator fades the whole mix over the final 30 s and exits with code
-  // 3 when it completes; onExited treats that as a normal stop. A new
+  // Fade-out timer: minutes (fractional ok) or "off"/0 to cancel. Finite
+  // values above maxTimerMinutes (24 h) are clamped to the cap; non-finite
+  // or negative input is ignored and leaves any existing timer unchanged.
+  // The generator fades the whole mix over the final 30 s and exits with
+  // code 3 when it completes; onExited treats that as a normal stop. A new
   // timer replaces the old one; cancelling mid-fade restores the level.
   function setTimer(value) {
     var s = String(value === undefined || value === null ? "" : value).trim().toLowerCase()
@@ -509,6 +514,7 @@ Item {
     }
     var m = Number(s)
     if (!isFinite(m) || m <= 0) return
+    if (m > maxTimerMinutes) m = maxTimerMinutes
     timerMinutes = m
     timerArmed = true
     if (player.running) tell("TIMER " + m + "\n")
@@ -602,7 +608,8 @@ Item {
       noiseVolume: Math.round(noiseVolume * 100),
       rainVolume: Math.round(rainVolume * 100),
       masterVolume: Math.round(masterVolume * 100),
-      headphones: true
+      // Binaural beats need headphones; isochronic mode works on speakers.
+      headphones: toneMode === "binaural"
     })
   }
 

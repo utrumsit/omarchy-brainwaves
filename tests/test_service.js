@@ -537,5 +537,75 @@ function loadService() {
   ok("pending retry still respawns after reset", env.player.running === true);
 }
 
+// M1: fade-out timer cap — finite values above 24 h clamp to
+// maxTimerMinutes; inf/nan/negative are ignored without touching state;
+// 0/off/none still cancel.
+{
+  const env = loadService();
+  const { ctx, playerWrites } = env;
+  ok("service timer cap is 24 h", ctx.maxTimerMinutes === 1440);
+
+  // Start the generator so setTimer reports TIMER lines to it.
+  ctx.playing = true;
+  env.player.running = true;
+  playerWrites.length = 0;
+
+  ctx.setTimer(30);
+  ok("normal timer armed",
+     ctx.timerMinutes === 30 && ctx.timerArmed === true
+     && playerWrites[playerWrites.length - 1] === "TIMER 30\n");
+
+  ctx.setTimer(999999);
+  ok("huge timer clamped to the cap",
+     ctx.timerMinutes === 1440 && ctx.timerArmed === true
+     && playerWrites[playerWrites.length - 1] === "TIMER 1440\n");
+
+  ctx.setTimer(1440);
+  ok("timer at the cap kept", ctx.timerMinutes === 1440);
+  ctx.setTimer(1440.5);
+  ok("timer just over the cap clamped", ctx.timerMinutes === 1440);
+  ctx.setTimer(0.5);
+  ok("fractional timer preserved", ctx.timerMinutes === 0.5);
+
+  // Non-finite and negative input: ignored, existing timer untouched.
+  ctx.setTimer("inf");
+  ok("inf timer ignored, state unchanged", ctx.timerMinutes === 0.5);
+  ctx.setTimer("nan");
+  ok("nan timer ignored, state unchanged", ctx.timerMinutes === 0.5);
+  ctx.setTimer(Infinity);
+  ok("Infinity ignored, state unchanged", ctx.timerMinutes === 0.5);
+  ctx.setTimer(-5);
+  ok("negative timer ignored, state unchanged", ctx.timerMinutes === 0.5);
+
+  // Cancellation spellings still clear/disarm the timer.
+  let cancelOk = true;
+  for (const c of ["0", "0.0", "off", "OFF", "none", "None", "  off  "]) {
+    ctx.setTimer(30);
+    ctx.setTimer(c);
+    if (!(ctx.timerMinutes === 0 && ctx.timerArmed === false)) cancelOk = false;
+  }
+  ok("0/off/none cancel the timer", cancelOk);
+  playerWrites.length = 0;
+  ctx.setTimer(30);
+  ctx.setTimer("off");
+  ok("cancel reports TIMER off to a running generator",
+     playerWrites.indexOf("TIMER off\n") >= 0);
+}
+
+// I5: status headphones reflects the tone mode — binaural needs
+// headphones; isochronic works on speakers.
+{
+  const env = loadService();
+  const { ctx } = env;
+  ctx.toneMode = "binaural";
+  let st = JSON.parse(ctx.statusJson());
+  ok("status headphones true in binaural mode",
+     st.headphones === true && st.mode === "binaural");
+  ctx.toneMode = "isochronic";
+  st = JSON.parse(ctx.statusJson());
+  ok("status headphones false in isochronic mode",
+     st.headphones === false && st.mode === "isochronic");
+}
+
 console.log(pass + " passed, " + fail + " failed");
 process.exit(fail ? 1 : 0);

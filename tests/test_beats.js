@@ -122,5 +122,28 @@ ok("right column row-major", (() => {
 })());
 ok("columns split eight evenly", B.column(null, 0).length === 4 && B.column(null, 1).length === 4);
 
+// L6: bool() is case-insensitive and whitespace-tolerant for strings.
+ok("bool false strings case-insensitive",
+   B.bool("false") === false && B.bool("FALSE") === false && B.bool("False") === false);
+ok("bool zero/off/no strings false",
+   B.bool("0") === false && B.bool("OFF") === false && B.bool("No") === false);
+ok("bool true strings case-insensitive",
+   B.bool("true") === true && B.bool("TRUE") === true && B.bool("On") === true
+   && B.bool("YES") === true && B.bool("1") === true);
+ok("bool trims whitespace",
+   B.bool("  false  ") === false && B.bool("\tOFF\n") === false
+   && B.bool(" true ") === true);
+ok("bool unrecognized string stays true (previous behavior)",
+   B.bool("maybe") === true && B.bool("") === true && B.bool("2") === true);
+ok("bool numbers unchanged", B.bool(0) === false && B.bool(1) === true && B.bool(42) === true);
+ok("bool booleans unchanged", B.bool(true) === true && B.bool(false) === false);
+ok("bool undefined/null keep fallback",
+   B.bool(undefined, true) === true && B.bool(undefined, false) === false
+   && B.bool(null, true) === true && B.bool(null, false) === false);
+ok("config uses case-insensitive bool",
+   B.config({ noise: "OFF" }).noise === false
+   && B.config({ rain: "ON" }).rain === true
+   && B.config({ noise: " No " }).noise === false);
+
 console.log(pass + " passed, " + fail + " failed");
 process.exit(fail ? 1 : 0);

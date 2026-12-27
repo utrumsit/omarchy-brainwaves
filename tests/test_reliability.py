@@ -584,6 +584,147 @@ class TestLiveStalledSinkEndToEnd(unittest.TestCase):
         self._assert_player_gone()
 
 
+class TestTimerCap(unittest.TestCase):
+    """M1: fade-out timers are capped at MAX_TIMER_MINUTES (24 h) in the
+    engine; huge/inf/nan/negative input never crashes or half-mutates
+    timer state, and cancellation still works."""
+
+    def _engine(self):
+        return B.Engine(200.0, 10.0, noise=False, seed=1)
+
+    def _timer_state(self, eng):
+        return (eng.timer_dur, eng.timer_dur_frames, eng.timer_start)
+
+    def test_cap_constant_is_24_hours(self):
+        self.assertEqual(B.MAX_TIMER_MINUTES, 1440)
+
+    def test_huge_timer_clamped_to_cap(self):
+        eng = self._engine()
+        self.assertTrue(eng.set_timer(10 ** 6))
+        self.assertAlmostEqual(eng.timer_dur, B.MAX_TIMER_MINUTES * 60.0)
+        # The frame count stays finite and int()-safe at the cap.
+        self.assertEqual(eng.timer_dur_frames,
+                         int(B.MAX_TIMER_MINUTES * 60.0 * B.RATE))
+
+    def test_boundary_values(self):
+        eng = self._engine()
+        eng.set_timer(1440)      # exactly at the cap: kept
+        self.assertAlmostEqual(eng.timer_dur, 1440 * 60.0)
+        eng.set_timer(1440.5)    # just over: clamped
+        self.assertAlmostEqual(eng.timer_dur, 1440 * 60.0)
+        eng.set_timer(1439.5)    # just under: kept
+        self.assertAlmostEqual(eng.timer_dur, 1439.5 * 60.0)
+
+    def test_fractional_positive_timers_preserved(self):
+        eng = self._engine()
+        self.assertTrue(eng.set_timer(0.5))
+        self.assertAlmostEqual(eng.timer_dur, 30.0)
+        self.assertTrue(eng.set_timer(0.01))
+        self.assertAlmostEqual(eng.timer_dur, 0.6)
+
+    def test_huge_integer_input_does_not_crash(self):
+        eng = self._engine()
+        eng.set_timer(30)
+        before = self._timer_state(eng)
+        # float(10 ** 400) raises OverflowError — must be ignored cleanly.
+        self.assertFalse(eng.set_timer(10 ** 400))
+        self.assertEqual(self._timer_state(eng), before)
+
+    def test_nonfinite_and_negative_leave_timer_unchanged(self):
+        eng = self._engine()
+        eng.set_timer(30)
+        before = self._timer_state(eng)
+        for bad in (float("inf"), float("-inf"), float("nan"), -1.0, -0.5):
+            self.assertFalse(eng.set_timer(bad))
+            self.assertEqual(self._timer_state(eng), before)
+
+    def test_cancellation_still_works(self):
+        eng = self._engine()
+        eng.set_timer(30)
+        self.assertIsNotNone(eng.timer_dur)
+        self.assertTrue(eng.set_timer(0.0))
+        self.assertIsNone(eng.timer_dur)
+        self.assertEqual(eng.timer_dur_frames, 0)
+
+    def test_apply_command_timer_guards_and_cancellation(self):
+        eng = self._engine()
+        B.apply_command(eng, "TIMER 30")
+        before = self._timer_state(eng)
+        # Malformed / huge / non-finite commands: ignored, no crash, no
+        # partial mutation of timer state.
+        for line in ("TIMER bogus", "TIMER " + "9" * 400, "TIMER 1e400",
+                     "TIMER inf", "TIMER nan", "TIMER -5"):
+            B.apply_command(eng, line)
+            self.assertEqual(self._timer_state(eng), before)
+        # A huge-but-finite value clamps to the cap instead of arming an
+        # unbounded timer.
+        B.apply_command(eng, "TIMER 999999999")
+        self.assertAlmostEqual(eng.timer_dur, B.MAX_TIMER_MINUTES * 60.0)
+        # Cancellation spellings still clear the timer.
+        for line in ("TIMER 0", "TIMER off", "TIMER none", "TIMER OFF",
+                     "TIMER None"):
+            eng.set_timer(30)
+            B.apply_command(eng, line)
+            self.assertIsNone(eng.timer_dur)
+
+
+class TestDurationValidation(unittest.TestCase):
+    """L4: --duration is validated in main() (and at the start of
+    run_live()) before the player is spawned; invalid values exit 2 with
+    a short stderr message and no traceback."""
+
+    def _run_main(self, duration_arg):
+        err = io.StringIO()
+        with mock.patch.object(B.subprocess, "Popen") as popen, \
+             mock.patch.object(B, "run_live", return_value=0) as run_live, \
+             mock.patch.object(B, "run_raw", return_value=0) as run_raw:
+            with redirect_stderr(err):
+                # `--duration=` form so argparse also accepts values that
+                # start with a dash (e.g. -inf) as option arguments.
+                rc = B.main(["--carrier", "200", "--beat", "10",
+                             "--duration=" + duration_arg])
+        return rc, err.getvalue(), popen, run_live, run_raw
+
+    def test_invalid_durations_rejected_before_spawning(self):
+        for bad in ("inf", "-inf", "nan", "NaN", "-1", "-0.5",
+                    "1e308", "1e400"):
+            with self.subTest(duration=bad):
+                rc, err, popen, run_live, run_raw = self._run_main(bad)
+                self.assertEqual(rc, 2)
+                popen.assert_not_called()
+                run_live.assert_not_called()
+                run_raw.assert_not_called()
+                # Short message on stderr, no traceback.
+                self.assertIn("--duration", err)
+                self.assertNotIn("Traceback", err)
+                self.assertLess(len(err), 200)
+
+    def test_valid_durations_reach_the_runner(self):
+        for good, expected in (("0", 0.0), ("0.5", 0.5), ("1", 1.0),
+                               ("123.456", 123.456), ("3600", 3600.0),
+                               ("1e300", 1e300)):
+            with self.subTest(duration=good):
+                rc, err, popen, run_live, run_raw = self._run_main(good)
+                self.assertEqual(rc, 0)
+                self.assertEqual(err, "")
+                run_live.assert_called_once()
+                self.assertEqual(run_live.call_args[0][1], expected)
+                run_raw.assert_not_called()
+                popen.assert_not_called()
+
+    def test_run_live_rejects_invalid_duration_before_spawning(self):
+        eng = B.Engine(200.0, 10.0, noise=False, seed=1)
+        for bad in (float("inf"), float("nan"), -1.0, 1e308):
+            with self.subTest(duration=bad):
+                err = io.StringIO()
+                with mock.patch.object(B.subprocess, "Popen") as popen:
+                    with redirect_stderr(err):
+                        rc = B.run_live(eng, bad)
+                self.assertEqual(rc, 2)
+                popen.assert_not_called()
+                self.assertIn("--duration", err.getvalue())
+
+
 if __name__ == "__main__":
     os.chdir(ROOT)
     unittest.main()

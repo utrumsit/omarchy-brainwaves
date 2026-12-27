@@ -118,6 +118,10 @@ NOTCH_Q = 1.4
 NOISE_XFADE_SEC = 0.05
 # Fade-out timer: the last 30 s of the mix fade to zero (raised cosine).
 TIMER_FADE_SEC = 30.0
+# Hard cap on a fade-out timer: 24 h, in minutes. A finite TIMER above the
+# cap is clamped to it, so a malformed or hostile command can never arm an
+# unbounded timer. Service.qml clamps at the same value.
+MAX_TIMER_MINUTES = 1440.0
 # A cancelled timer restores the level over ~0.3 s instead of snapping.
 TIMER_RESTORE_SEC = 0.3
 
@@ -999,16 +1003,21 @@ class Engine:
         when shorter) and the engine stops cleanly — run_live/run_raw
         then exit with EXIT_TIMER so the shell knows not to respawn.
         0 cancels; a fade already in progress is restored smoothly.
-        A new timer replaces the old one. Unknown/negative ignored."""
+        A new timer replaces the old one. Finite values above
+        MAX_TIMER_MINUTES (24 h) are clamped to the cap; unknown,
+        non-finite, huge (float() OverflowError) or negative values are
+        ignored without touching any timer state."""
         try:
             m = float(minutes)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False
         if not math.isfinite(m) or m < 0.0:
             return False
         if m == 0.0:
             self._cancel_timer()
             return True
+        if m > MAX_TIMER_MINUTES:
+            m = MAX_TIMER_MINUTES
         dur = m * 60.0
         self.timer_dur = dur
         self.timer_start = self.frame
@@ -1441,9 +1450,12 @@ def apply_command(engine: Engine, line: str) -> None:
             engine.set_timer(0.0)
             return
         try:
-            engine.set_timer(float(arg))
-        except ValueError:
-            return
+            m = float(arg)
+        except (ValueError, OverflowError):
+            return  # malformed or huge (e.g. hundreds of digits): keep state
+        if not math.isfinite(m):
+            return  # inf/nan: ignore, leave any existing timer unchanged
+        engine.set_timer(m)
         return
 
 
@@ -1547,7 +1559,29 @@ def write_stdin_bounded(
     return True
 
 
+# --duration bounds: finite, non-negative, and duration * RATE must stay
+# finite so the frame count is safe for int() — a huge value like 1e308
+# overflows to inf. 0 means "run until STOP/SIGTERM".
+DURATION_ERROR = ("binaural: --duration must be a finite, non-negative "
+                  "number of seconds\n")
+
+
+def valid_duration(duration: float) -> bool:
+    """True when a run duration is usable (see DURATION_ERROR)."""
+    try:
+        d = float(duration)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(d) or d < 0.0:
+        return False
+    return math.isfinite(d * RATE)
+
+
 def run_live(engine: Engine, duration: float) -> int:
+    # Reject malformed durations before spawning the player.
+    if not valid_duration(duration):
+        sys.stderr.write(DURATION_ERROR)
+        return 2
     cmd = player_command()
     if cmd is None:
         sys.stderr.write("binaural: need pw-play or paplay on PATH\n")
@@ -1670,6 +1704,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.carrier <= 0 or args.beat <= 0:
         sys.stderr.write("binaural: carrier and beat must be positive\n")
+        return 2
+    # Validate before decoding rain or starting anything.
+    if not valid_duration(args.duration):
+        sys.stderr.write(DURATION_ERROR)
         return 2
     rain_pcm = decode_rain_pcm(args.rain_file) if args.rain_file else b""
     engine = Engine(
