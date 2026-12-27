@@ -3,9 +3,9 @@
   "id": "utrumsit.brainwaves",
   "name": "Brainwaves",
   "version": "0.1.0",
-  "author": "Callum Lees",
+  "author": "Karl Schudt (forked from Callum Lees)",
   "license": "MIT",
-  "description": "A minimal binaural beat suite, including options for brown noise or rain sounds with independent level controls",
+  "description": "Binaural and isochronic beats, six noise colors (including tinnitus masking and notched noise), 0.1 Hz breathing, and rain with independent level controls",
   "kinds": [
     "service",
     "bar-widget"
@@ -17,7 +17,7 @@
   },
   "barWidget": {
     "displayName": "Brainwaves",
-    "description": "Binaural beats with brown noise and rain",
+    "description": "Binaural/isochronic beats, six noise colors, and rain",
     "category": "Audio",
     "defaultSection": "center",
     "allowMultiple": false,
