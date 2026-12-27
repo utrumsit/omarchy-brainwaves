@@ -65,6 +65,10 @@ BarWidget {
   // True while the popup shows the gesture cheat sheet in place of the
   // preset grid ("?" button / "?" key). Reset on every open and close.
   property bool helpOpen: false
+  // True while the cheat sheet's reset button shows its "Defaults restored"
+  // confirmation (~1.2 s). Never survives an open/close cycle of the sheet.
+  property bool resetFlash: false
+  onHelpOpenChanged: resetFlash = false
 
   // Keyboard cursor. Header row (-1): carrier | volume | noise | rain.
   // Preset rows 0–3: 2-column grid. Focus rings only while keyboardNavActive.
@@ -296,6 +300,13 @@ BarWidget {
     id: maskFlashTimer
     interval: 1200
     onTriggered: root.maskAdjustFlash = false
+  }
+
+  Timer {
+    id: resetFlashTimer
+    interval: 1200
+    repeat: false
+    onTriggered: root.resetFlash = false
   }
 
   IpcHandler {
@@ -902,60 +913,128 @@ BarWidget {
             font.bold: true
           }
 
-          Column {
-            anchors.verticalCenter: parent.verticalCenter
-            width: parent.width
-            spacing: Style.space(12)
+          // Gesture rows live in everything above the reset button, so the
+          // two can never overlap however the theme scales fonts and spacing.
+          Item {
+            id: helpEntriesArea
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.bottom: resetDefaultsRow.top
+            anchors.bottomMargin: Style.space(8)
 
-            HelpEntry {
+            Column {
+              anchors.verticalCenter: parent.verticalCenter
               width: parent.width
-              labelWidth: helpLabelMetrics.implicitWidth
-              label: "Sine"
-              desc1: "drag carrier 60–500 Hz · right/double-click resets 200"
+              spacing: Style.space(10)
+
+              HelpEntry {
+                width: parent.width
+                labelWidth: helpLabelMetrics.implicitWidth
+                label: "Sine"
+                desc1: "drag carrier 60–500 Hz · right/double-click resets 200"
+              }
+
+              HelpEntry {
+                width: parent.width
+                labelWidth: helpLabelMetrics.implicitWidth
+                label: "Hz pill"
+                desc1: "click switches binaural/isochronic"
+              }
+
+              HelpEntry {
+                width: parent.width
+                labelWidth: helpLabelMetrics.implicitWidth
+                label: "Scope"
+                desc1: "click mute/unmute · drag for tone volume"
+              }
+
+              HelpEntry {
+                width: parent.width
+                labelWidth: helpLabelMetrics.implicitWidth
+                label: "Noise"
+                desc1: "click on/off · drag volume · scroll or right-click color"
+                desc2: "Shift+scroll sets mask/notch Hz"
+              }
+
+              HelpEntry {
+                width: parent.width
+                labelWidth: helpLabelMetrics.implicitWidth
+                label: "Rain"
+                desc1: "click on/off · drag or scroll volume"
+              }
+
+              HelpEntry {
+                width: parent.width
+                labelWidth: helpLabelMetrics.implicitWidth
+                label: "Bar icon"
+                desc1: "right-click mutes/restores all"
+              }
+
+              HelpEntry {
+                width: parent.width
+                labelWidth: helpLabelMetrics.implicitWidth
+                label: "Keys"
+                desc1: "arrows/hjkl move · Enter/Space toggle"
+                desc2: "Shift+Up/Down nudge · ? help"
+              }
+            }
+          }
+
+          // Compact "Reset defaults" panic button pinned to the bottom of
+          // the sheet — the popup footprint never changes. Width is measured
+          // from the longer confirmation label ("Defaults restored"), so the
+          // button keeps a stable size while it confirms.
+          Item {
+            id: resetDefaultsRow
+            anchors.bottom: parent.bottom
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: resetLabelMetrics.implicitWidth + Style.space(24)
+            height: Style.space(24)
+
+            Text {
+              id: resetLabelMetrics
+              visible: false
+              textFormat: Text.PlainText
+              text: "Defaults restored"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
             }
 
-            HelpEntry {
-              width: parent.width
-              labelWidth: helpLabelMetrics.implicitWidth
-              label: "Hz pill"
-              desc1: "click switches binaural/isochronic"
+            BorderSurface {
+              anchors.fill: parent
+              radius: Math.min(Style.cornerRadius, Math.floor(height / 2))
+              color: Style.controlFill(false, resetDefaultsMouse.containsMouse,
+                                      root.fg, root.accent)
+              borderSpec: Border.controlSpec(
+                resetDefaultsMouse.containsMouse ? "hover-cursor" : "normal",
+                root.fg, root.accent)
+              Behavior on color { ColorAnimation { duration: 100 } }
             }
 
-            HelpEntry {
-              width: parent.width
-              labelWidth: helpLabelMetrics.implicitWidth
-              label: "Scope"
-              desc1: "click mute/unmute · drag for tone volume"
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: root.resetFlash ? "Defaults restored" : "Reset defaults"
+              color: root.resetFlash ? root.accent : root.fg
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              Behavior on color { ColorAnimation { duration: 100 } }
             }
 
-            HelpEntry {
-              width: parent.width
-              labelWidth: helpLabelMetrics.implicitWidth
-              label: "Noise"
-              desc1: "click on/off · drag volume · scroll or right-click color"
-              desc2: "Shift+scroll sets mask/notch Hz"
-            }
-
-            HelpEntry {
-              width: parent.width
-              labelWidth: helpLabelMetrics.implicitWidth
-              label: "Rain"
-              desc1: "click on/off · drag or scroll volume"
-            }
-
-            HelpEntry {
-              width: parent.width
-              labelWidth: helpLabelMetrics.implicitWidth
-              label: "Bar icon"
-              desc1: "right-click mutes/restores all"
-            }
-
-            HelpEntry {
-              width: parent.width
-              labelWidth: helpLabelMetrics.implicitWidth
-              label: "Keys"
-              desc1: "arrows/hjkl move · Enter/Space toggle"
-              desc2: "Shift+Up/Down nudge · ? help"
+            MouseArea {
+              id: resetDefaultsMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                if (!root.ready || typeof root.beats.resetDefaults !== "function") return
+                root.beats.resetDefaults()
+                root.resetFlash = true
+                resetFlashTimer.restart()
+              }
             }
           }
         }

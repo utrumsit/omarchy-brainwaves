@@ -97,7 +97,14 @@ highlight to that control.
 
 A small **?** button tucked in just left of the noise icon — or the **?** key —
 swaps the preset grid for a one-screen gesture cheat sheet in place; the popup
-keeps its size. **Esc** closes the cheat sheet first, then the popup.
+keeps its size. **Esc** closes the cheat sheet first, then the popup. The cheat
+sheet ends with a compact **Reset defaults** button: it puts every tunable
+parameter — carrier, tone mode, noise color, mask/notch frequency, and all four
+volume levels — back on its default, cancels any fade-out timer, and retunes a
+running mix in place. The selected preset and whatever is currently playing are
+kept, and a stopped Brainwaves stays stopped; the button confirms with
+"Defaults restored" for a moment. The same reset is available over IPC as
+`omarchy-shell brainwaves reset`.
 
 Noise is generated in-process; rain is Moodist's **Light Rain** sample decoded
 once to PCM and mixed in the same stream (see `THIRD_PARTY.md`).
@@ -175,6 +182,7 @@ omarchy-shell brainwaves mode isochronic # binaural | isochronic; no argument to
 omarchy-shell brainwaves noisecolor pink # brown | pink | white | gray | mask | notch; no argument = next
 omarchy-shell brainwaves maskfreq 4000   # mask/notch center, 2000–12000 Hz
 omarchy-shell brainwaves timer 30        # fade out after 30 minutes (fractions ok); timer off cancels
+omarchy-shell brainwaves reset           # every tunable back to defaults (preset and mix preserved)
 omarchy-shell shell toggle utrumsit.brainwaves   # open / close the popup
 ```
 

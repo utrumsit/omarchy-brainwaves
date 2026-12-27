@@ -461,6 +461,56 @@ Item {
     setRain(true)
   }
 
+  // Panic button (help sheet + IPC `reset`): every user-tunable parameter
+  // goes back to its Beats.js default. Properties are assigned directly —
+  // the volume/carrier setters would arm and start audio, which a reset
+  // must never do. The selected preset and the currently playing mix are
+  // preserved; a stopped, unmuted service stays stopped.
+  function resetDefaults() {
+    // Hydrate first so a later hydration cannot overwrite the reset.
+    hydrate()
+    var wasMuted = muted
+
+    // Cancel any armed fade-out timer.
+    timerMinutes = 0
+    timerArmed = false
+
+    carrierHz = Beats.DEFAULT_CARRIER
+    toneMode = Beats.DEFAULT_MODE
+    noiseColor = Beats.DEFAULT_NOISE_COLOR
+    maskFreq = Beats.DEFAULT_MASK_FREQ
+    volume = Beats.DEFAULT_VOLUME
+    volumeSnap = 1
+    noiseVolume = Beats.DEFAULT_VOLUME
+    noiseVolumeSnap = 1
+    rainVolume = Beats.DEFAULT_VOLUME
+    rainVolumeSnap = 1
+    masterVolume = Beats.DEFAULT_VOLUME
+
+    // Retune a running generator in place; never start one.
+    if (player.running) {
+      tell("CARRIER " + carrierHz + "\n")
+      tell("MODE " + toneMode + "\n")
+      tell("NOISECOLOR " + noiseColor + "\n")
+      tell("MASKFREQ " + maskFreq + "\n")
+      tell("VOLUME " + toneGain() + "\n")
+      tell("NOISEVOL " + noiseGain() + "\n")
+      tell("RAINVOL " + rainGain() + "\n")
+      tell("TIMER off\n")
+    }
+
+    // Muted: restore the pre-mute mix at the new defaults via the existing
+    // unmuteAll behavior, then drop the stale mute snapshots.
+    if (wasMuted) unmuteAll()
+    snapPlaying = false
+    snapNoise = false
+    snapRain = false
+
+    // Persist now — a pending debounced write must not drift back.
+    persistTimer.stop()
+    persist()
+  }
+
   function statusJson() {
     return JSON.stringify({
       playing: playing,
@@ -600,5 +650,8 @@ Item {
       root.setTimer(value)
       return root.statusJson()
     }
+    // Reset every tunable parameter to its default (help sheet button).
+    // Preset and the current mix are preserved; a stopped service stays stopped.
+    function reset(): string { root.resetDefaults(); return root.statusJson() }
   }
 }
