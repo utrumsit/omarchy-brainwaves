@@ -217,8 +217,11 @@ Per-bed levels stay in the popup (oscilloscope / noise / rain scrubs).
   `MASKFREQ` / `TIMER` / `STOP`.
 - `assets/light-rain.mp3` is the rain bed (Moodist; see `THIRD_PARTY.md`).
 
-Tests: `python3 -m unittest tests/test_binaural.py` (real rendered PCM) and
-`node tests/test_beats.js`.
+Tests: `python3 -m unittest discover -s tests -p 'test_*.py'` (real rendered
+PCM in `test_binaural.py`; rain-decode caps and player-pipe reliability in
+`test_reliability.py`), `node tests/test_beats.js`, and
+`node tests/test_service.js` (mocked Service.qml crash-backoff). QML syntax:
+`/usr/lib/qt6/bin/qmllint *.qml`.
 
 ## Scientific Background & References
 

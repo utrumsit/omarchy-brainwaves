@@ -51,6 +51,14 @@ Item {
   // True while a TIMER is armed and the UI has not STOPped since; the
   // generator exits with code 3 when the timer expires (see onExited).
   property bool timerArmed: false
+  // Generator crash backoff: a generator that dies while audio is
+  // requested is retried with growing delay (500ms, 1s, 2s, 4s). After
+  // maxGeneratorRetries consecutive failures the service gives up and
+  // cleanly clears the audio state instead of respawning forever. The
+  // streak resets once a generator stays alive long enough to count as
+  // healthy (stabilityTimer) or on an explicit user action.
+  property int generatorRetries: 0
+  readonly property int maxGeneratorRetries: 4
   // Moodist light-rain.mp3 — decoded once by the generator to PCM cache.
   readonly property string rainFile: sourceDir + "/assets/light-rain.mp3"
 
@@ -132,10 +140,57 @@ Item {
   }
 
   function ensureGenerator() {
+    // A crash retry is pending: passive updates (tell(), volume syncs)
+    // must not bypass the backoff and start the generator early. Explicit
+    // user actions go through userStartGenerator(), which cancels the
+    // pending retry.
+    if (retryTimer.running) return
     if (player.running) return
     if (!(playing || noiseLive || rainLive)) return
     player.command = generatorArgs()
     player.running = true
+  }
+
+  // Explicit user action (play/toggle/bed-on/unmute): cancel a pending
+  // crash retry and start immediately, with a fresh backoff streak.
+  function userStartGenerator() {
+    retryTimer.stop()
+    generatorRetries = 0
+    ensureGenerator()
+  }
+
+  // Next crash respawn with exponential backoff: 500ms, 1s, 2s, 4s.
+  // Past the cap, stop respawning and cleanly tear the audio state down.
+  function scheduleGeneratorRetry() {
+    if (generatorRetries >= maxGeneratorRetries) {
+      giveUpOnGenerator()
+      return
+    }
+    retryTimer.interval = 500 * Math.pow(2, generatorRetries)
+    generatorRetries += 1
+    retryTimer.restart()
+  }
+
+  function giveUpOnGenerator() {
+    retryTimer.stop()
+    stabilityTimer.stop()
+    generatorRetries = 0
+    playing = false
+    noiseLive = false
+    rainLive = false
+    timerArmed = false
+    timerMinutes = 0
+    muted = false
+    snapPlaying = false
+    snapNoise = false
+    snapRain = false
+    console.warn("Brainwaves: generator kept failing to stay alive; "
+                 + "gave up after " + maxGeneratorRetries + " retries")
+  }
+
+  // User stopping or muting everything cancels a pending crash retry.
+  function cancelGeneratorRetry() {
+    retryTimer.stop()
   }
 
   function tell(line) {
@@ -152,6 +207,12 @@ Item {
 
   function shutdownIfIdle() {
     if (playing || noiseLive || rainLive) return
+    // Nothing is sounding any more: drop a pending crash retry before the
+    // early return below. The generator may already be gone (the crash is
+    // what armed the retry), so returning here must not leave the timer
+    // running — it would respawn a generator for a mix the user just
+    // silenced. Beds still sounding keep their retry (guarded above).
+    cancelGeneratorRetry()
     if (!player.running) return
     // A user-initiated stop cancels any armed fade-out timer.
     timerArmed = false
@@ -162,7 +223,7 @@ Item {
   function applyNoiseLive(on) {
     noiseLive = !!on
     if (noiseLive) {
-      ensureGenerator()
+      userStartGenerator()
       tell("NOISE on\n")
       tell("NOISEVOL " + noiseGain() + "\n")
     } else {
@@ -174,7 +235,7 @@ Item {
   function applyRainLive(on) {
     rainLive = !!on
     if (rainLive) {
-      ensureGenerator()
+      userStartGenerator()
       tell("RAIN on\n")
       tell("RAINVOL " + rainGain() + "\n")
     } else {
@@ -197,7 +258,7 @@ Item {
     presetId = p.id
     playing = true
     schedulePersist()
-    ensureGenerator()
+    userStartGenerator()
     if (wasPlaying) {
       tell(presetCommand(p) + "\n")
       return
@@ -226,6 +287,7 @@ Item {
     noiseLive = false
     rainLive = false
     timerArmed = false
+    cancelGeneratorRetry()
     if (player.running)
       player.write("TONES off\nNOISE off\nRAIN off\nSTOP\n")
   }
@@ -240,6 +302,7 @@ Item {
     noiseLive = false
     rainLive = false
     timerArmed = false
+    cancelGeneratorRetry()
     if (player.running)
       player.write("TONES off\nNOISE off\nRAIN off\nSTOP\n")
   }
@@ -250,7 +313,7 @@ Item {
     if (snapPlaying) {
       var p = Beats.resolvePreset(presetId)
       playing = true
-      ensureGenerator()
+      userStartGenerator()
       tell(presetCommand(p) + "\nTONES on\n")
       tell("VOLUME " + toneGain() + "\n")
     }
@@ -471,6 +534,12 @@ Item {
     hydrate()
     var wasMuted = muted
 
+    // A fresh failure streak: the next crash gets the full backoff
+    // budget again. A pending retry is left alone — the mix (if any) is
+    // preserved and should keep playing; reset never starts a stopped
+    // service on its own.
+    generatorRetries = 0
+
     // Cancel any armed fade-out timer.
     timerMinutes = 0
     timerArmed = false
@@ -544,12 +613,33 @@ Item {
     onTriggered: root.persist()
   }
 
+  // Crash-respawn backoff timer (see scheduleGeneratorRetry).
+  Timer {
+    id: retryTimer
+    interval: 500
+    repeat: false
+    onTriggered: root.ensureGenerator()
+  }
+
+  // A generator that stays alive this long counts as healthy: reset the
+  // consecutive-failure streak so a later crash gets the full backoff
+  // budget again.
+  Timer {
+    id: stabilityTimer
+    interval: 8000
+    repeat: false
+    onTriggered: root.generatorRetries = 0
+  }
+
   Component.onCompleted: hydrate()
 
   Process {
     id: player
     stdinEnabled: true
     onStarted: {
+      // Watch this run for health: surviving stabilityTimer resets the
+      // consecutive-failure streak.
+      stabilityTimer.restart()
       player.write("VOLUME " + root.toneGain() + "\n")
       player.write("NOISEVOL " + root.noiseGain() + "\n")
       player.write("RAINVOL " + root.rainGain() + "\n")
@@ -570,9 +660,13 @@ Item {
       }
     }
     onExited: function(exitCode) {
+      // The process is gone: stop watching its health.
+      stabilityTimer.stop()
       // Exit code 3: the fade-out TIMER expired — a deliberate, clean
-      // stop. Clear the bed state and do NOT respawn.
+      // stop. Clear the bed state, reset the failure streak, and do NOT
+      // respawn.
       if (exitCode === 3) {
+        root.generatorRetries = 0
         root.timerArmed = false
         root.timerMinutes = 0
         root.muted = false
@@ -584,9 +678,11 @@ Item {
         root.rainLive = false
         return
       }
-      // Any other exit: only respawn if something still needs audio (crash).
+      // Any other exit: retry with backoff only if something still needs
+      // audio (crash). Past the retry cap this gives up cleanly instead
+      // of respawning forever.
       if (root.playing || root.noiseLive || root.rainLive)
-        Qt.callLater(root.ensureGenerator)
+        root.scheduleGeneratorRetry()
     }
   }
 

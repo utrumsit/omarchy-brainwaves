@@ -37,6 +37,8 @@ import fcntl
 import math
 import os
 import queue
+import select
+import selectors
 import shutil
 import signal
 import stat
@@ -118,6 +120,27 @@ NOISE_XFADE_SEC = 0.05
 TIMER_FADE_SEC = 30.0
 # A cancelled timer restores the level over ~0.3 s instead of snapping.
 TIMER_RESTORE_SEC = 0.3
+
+# Hard caps on the ffmpeg rain decode. The bundled asset is ~150 s, so 300 s
+# of PCM is a generous ceiling; anything past it is treated as a broken or
+# hostile source and the decode is killed. MAX_RAIN_PCM_BYTES also bounds the
+# cached-PCM read.
+MAX_RAIN_DURATION_SEC = 300
+MAX_RAIN_PCM_BYTES = MAX_RAIN_DURATION_SEC * RATE * CHANNELS * 2
+# ffmpeg diagnostics are drained (so the child never blocks on a full pipe)
+# but only the first 16 KiB is kept for the error message.
+MAX_RAIN_STDERR_BYTES = 16 * 1024
+# Wall-clock budget for one decode. A healthy ffmpeg decodes the asset in
+# well under a second; 30 s only trips on a stalled or hung child.
+RAIN_DECODE_TIMEOUT_SEC = 30.0
+
+# A write to the player's stdin that makes no progress for WRITE_STALL_SEC
+# means the audio sink is wedged: abandon it and exit nonzero so the shell
+# can retry (with backoff) or give up. While a write is incomplete it is
+# polled in WRITE_POLL_SEC slices, so STOP/SIGTERM still land promptly and
+# the loop never busy-waits.
+WRITE_STALL_SEC = 4.0
+WRITE_POLL_SEC = 0.05
 # Exit code when the engine stopped because the TIMER expired.
 EXIT_TIMER = 3
 # Prior rain used mpv --volume up to rainVolumeMax=80 with cubic softvol
@@ -550,16 +573,28 @@ def _open_nofollow(path: str, flags: int, mode: int = 0o600) -> int:
     return os.open(path, flags, mode)
 
 
-def _read_regular_nofollow(path: str) -> bytes:
-    """Read a regular file without following a final-component symlink."""
+def _read_regular_nofollow(path: str, limit: int | None = None) -> bytes:
+    """Read a regular file without following a final-component symlink.
+
+    With `limit`, refuse files larger than the limit via fstat and bound the
+    read to limit + 1 bytes, so a file that grows between the check and the
+    read is still rejected.
+    """
     fd = _open_nofollow(path, os.O_RDONLY)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return b""
+        if limit is not None and st.st_size > limit:
+            return b""
         with os.fdopen(fd, "rb") as fh:
             fd = -1
-            return fh.read()
+            if limit is None:
+                return fh.read()
+            data = fh.read(limit + 1)
+            if len(data) > limit:
+                return b""
+            return data
     finally:
         if fd >= 0:
             os.close(fd)
@@ -602,6 +637,103 @@ def _atomic_publish_pcm(dirpath: str, final_name: str, data: bytes) -> None:
                 pass
 
 
+class _RainDecodeError(Exception):
+    """Internal: the rain decode must be abandoned (cap, stall, or failure)."""
+
+
+def _run_rain_decode(cmd: list[str]) -> bytes | None:
+    """Run the ffmpeg decode under hard caps; return PCM bytes or None.
+
+    stdout is capped at MAX_RAIN_PCM_BYTES, stderr is drained but buffered
+    only up to MAX_RAIN_STDERR_BYTES, and the whole decode has a
+    RAIN_DECODE_TIMEOUT_SEC wall-clock deadline — including the case where
+    the child closes its pipes but never exits. On any violation the child
+    is killed and reaped, the pipes are closed, a short error is logged,
+    and None is returned; failed output is never cached.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        sys.stderr.write(f"binaural: rain decode failed: {exc}\n")
+        return None
+
+    sel = selectors.DefaultSelector()
+    try:
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        sel.register(proc.stdout, selectors.EVENT_READ, "out")
+        sel.register(proc.stderr, selectors.EVENT_READ, "err")
+        chunks: list[bytes] = []
+        total = 0
+        err_tail = bytearray()
+        deadline = time.monotonic() + RAIN_DECODE_TIMEOUT_SEC
+        pending = 2
+        while pending:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise _RainDecodeError("timed out")
+            for key, _ in sel.select(timeout):
+                try:
+                    data = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+                if not data:
+                    # EOF on this pipe: stop watching it.
+                    sel.unregister(key.fileobj)
+                    key.fileobj.close()
+                    pending -= 1
+                    continue
+                if key.data == "out":
+                    total += len(data)
+                    if total > MAX_RAIN_PCM_BYTES:
+                        raise _RainDecodeError("exceeded size cap")
+                    chunks.append(data)
+                else:
+                    room = MAX_RAIN_STDERR_BYTES - len(err_tail)
+                    if room > 0:
+                        err_tail.extend(data[:room])
+        # Both pipes are closed; the child must still exit within the
+        # deadline (it may have orphaned fds or simply be hung).
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _RainDecodeError("timed out")
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise _RainDecodeError("did not exit")
+        if rc != 0:
+            err = err_tail.decode("utf-8", "replace").strip()
+            raise _RainDecodeError(err or f"exit {rc}")
+        return b"".join(chunks)
+    except _RainDecodeError as exc:
+        sys.stderr.write(f"binaural: rain decode failed: {exc}\n")
+        return None
+    except OSError as exc:
+        sys.stderr.write(f"binaural: rain decode failed: {exc}\n")
+        return None
+    finally:
+        # Never leave a child, pipe, or selector behind — success or not.
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for fh in (proc.stdout, proc.stderr):
+            try:
+                fh.close()
+            except OSError:
+                pass
+        try:
+            sel.close()
+        except OSError:
+            pass
+
+
 def decode_rain_pcm(rain_file: str) -> bytes:
     """Decode/resample rain to PCM s16le RATE stereo; cache in a private dir."""
     if not rain_file or not os.path.isfile(rain_file):
@@ -627,7 +759,10 @@ def decode_rain_pcm(rain_file: str) -> bytes:
                 and stat.S_ISREG(st.st_mode)
                 and st.st_mtime >= src_mtime
             ):
-                data = _read_regular_nofollow(cache)
+                # Bounded read: an oversized cache (or one that grows past
+                # the cap between fstat and read) is rejected, and the
+                # decode below falls through to re-publish a good entry.
+                data = _read_regular_nofollow(cache, limit=MAX_RAIN_PCM_BYTES)
                 if len(data) >= CHANNELS * 2:
                     return data
         except OSError:
@@ -640,22 +775,20 @@ def decode_rain_pcm(rain_file: str) -> bytes:
     cmd = [
         ffmpeg, "-nostdin", "-v", "error",
         "-i", rain_file,
+        "-t", str(MAX_RAIN_DURATION_SEC),
         "-f", "s16le",
         "-acodec", "pcm_s16le",
         "-ac", str(CHANNELS),
         "-ar", str(RATE),
         "pipe:1",
     ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, check=False)
-    except OSError as exc:
-        sys.stderr.write(f"binaural: rain decode failed: {exc}\n")
+    data = _run_rain_decode(cmd)
+    if data is None:
+        # Failure already logged by _run_rain_decode; never cache it.
         return b""
-    if proc.returncode != 0 or not proc.stdout:
-        err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-        sys.stderr.write(f"binaural: rain decode failed: {err or 'empty'}\n")
+    if not data:
+        sys.stderr.write("binaural: rain decode failed: empty\n")
         return b""
-    data = proc.stdout
     if cache_dir:
         try:
             _atomic_publish_pcm(cache_dir, cache_name, data)
@@ -1358,6 +1491,62 @@ def run_raw(engine: Engine, duration: float, sink) -> int:
     return EXIT_TIMER if engine.timer_done else 0
 
 
+def write_stdin_bounded(
+    fd: int,
+    data: bytes,
+    should_stop,
+    player_gone,
+    drain,
+    stall_sec: float = WRITE_STALL_SEC,
+    poll_sec: float = WRITE_POLL_SEC,
+) -> bool:
+    """Write `data` to fd (a pipe) without blocking the caller.
+
+    Returns True once everything has been written. Returns False when the
+    write cannot be completed: the reader is gone, a stop was requested
+    while the pipe stayed unwritable (a wedged sink must not hold up
+    STOP/SIGTERM), or no progress was made for `stall_sec` seconds. Handles
+    partial writes, EAGAIN/EWOULDBLOCK (BlockingIOError) and EINTR, and
+    never busy-loops: each wait is a single select on a short slice.
+    `drain` is applied while waiting so queued commands (including STOP)
+    take effect even while the sink is blocked.
+    """
+    view = memoryview(data)
+    deadline = time.monotonic() + stall_sec
+    while view:
+        if player_gone():
+            return False
+        drain()
+        try:
+            n = os.write(fd, view)
+        except BlockingIOError:
+            n = 0  # pipe full; wait for writability below
+        except InterruptedError:
+            n = 0  # a signal interrupted the write; retry it
+        except OSError:
+            return False  # reader gone (EPIPE) or fd invalid
+        if n:
+            view = view[n:]
+            deadline = time.monotonic() + stall_sec
+            if not view:
+                return True
+        # No progress this round: wait for writability in short slices.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False  # wedged sink: stall deadline
+        try:
+            ready = select.select([], [fd], [], min(remaining, poll_sec))
+        except (OSError, ValueError):
+            return False
+        if not ready[1] and should_stop():
+            # The sink stayed blocked through the whole slice and a stop was
+            # requested: abandon the blocked write. If the pipe became
+            # writable we keep writing instead — a merely slow sink still
+            # completes its fade-out.
+            return False
+    return True
+
+
 def run_live(engine: Engine, duration: float) -> int:
     cmd = player_command()
     if cmd is None:
@@ -1373,10 +1562,8 @@ def run_live(engine: Engine, duration: float) -> int:
         preexec_fn=set_pdeathsig,
     )
     assert player.stdin is not None
-    shrink_pipe(player.stdin.fileno())
 
     commands: queue.Queue[str] = queue.Queue()
-    threading.Thread(target=stdin_loop, args=(commands,), daemon=True).start()
 
     stopping = False
 
@@ -1385,21 +1572,41 @@ def run_live(engine: Engine, duration: float) -> int:
         stopping = True
         engine.request_stop()
 
-    signal.signal(signal.SIGTERM, handle_stop)
-    signal.signal(signal.SIGINT, handle_stop)
+    def drain_commands() -> None:
+        while True:
+            try:
+                apply_command(engine, commands.get_nowait())
+            except queue.Empty:
+                break
 
     total = int(duration * RATE) if duration > 0 else None
     emitted = 0
     status = 0
+    stalled = False
     origin = time.monotonic()
     silent = 0
     try:
+        # Setup lives inside the protected block so a failure here (e.g.
+        # signal handlers unavailable off the main thread) still tears the
+        # player down cleanly instead of leaking it.
+        stdin_fd = player.stdin.fileno()
+        os.set_blocking(stdin_fd, False)
+        shrink_pipe(stdin_fd)
+        signal.signal(signal.SIGTERM, handle_stop)
+        signal.signal(signal.SIGINT, handle_stop)
+        threading.Thread(target=stdin_loop, args=(commands,), daemon=True).start()
+
+        def write_audio(data: bytes) -> bool:
+            return write_stdin_bounded(
+                stdin_fd,
+                data,
+                lambda: stopping or engine.stopping,
+                lambda: player.poll() is not None,
+                drain_commands,
+            )
+
         while player.poll() is None:
-            while True:
-                try:
-                    apply_command(engine, commands.get_nowait())
-                except queue.Empty:
-                    break
+            drain_commands()
             if total is not None and emitted >= total:
                 engine.request_stop()
             frames = CHUNK
@@ -1409,10 +1616,11 @@ def run_live(engine: Engine, duration: float) -> int:
                     break
                 if frames == 0:
                     frames = CHUNK
-            try:
-                player.stdin.write(engine.render(frames))
-                player.stdin.flush()
-            except BrokenPipeError:
+            if not write_audio(engine.render(frames)):
+                if player.poll() is None and not (stopping or engine.stopping):
+                    # Wedged audio sink: exit nonzero so the shell can
+                    # retry (with backoff) or eventually give up.
+                    stalled = True
                 break
             emitted += frames
             delay, origin = pace(origin, emitted, time.monotonic())
@@ -1432,13 +1640,20 @@ def run_live(engine: Engine, duration: float) -> int:
     finally:
         try:
             player.stdin.close()
-        except BrokenPipeError:
+        except (BrokenPipeError, OSError):
             pass
         try:
             player.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
-            player.kill()
-            player.wait()
+            player.terminate()
+            try:
+                player.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                player.kill()
+                player.wait()
+    if stalled:
+        sys.stderr.write("binaural: audio sink stalled; exiting for retry\n")
+        status = 1
     # A timer expiry is a deliberate, clean stop: signal it with a
     # distinct exit code so the shell does not respawn the generator.
     if engine.timer_done:
